@@ -2148,8 +2148,8 @@ react-dom/cjs/react-dom-client.production.js:
       cycle: true,
       base: (3 * 175 - 4 * 375) / 7,
       // the original +175 / −375 split averages −139 kcal a day
-      glute: { ppk: 2, bppk: 1.6, mode: "carb", share: 0.45 },
-      waist: { ppk: 2.2, bppk: 1.8, mode: "carb", share: 0.3 }
+      glute: { ppk: 2, bppk: 1.6, mode: "sculpt", share: 0.25 },
+      waist: { ppk: 2.2, bppk: 1.8, mode: "sculpt", share: 0.28 }
     }
   };
   const DAY_TYPES = {
@@ -2259,50 +2259,176 @@ react-dom/cjs/react-dom-client.production.js:
     }
     return GOAL_MONTHS[GOAL_MONTHS.length - 1];
   }
-  function learnTdee(formula, today, weighIns, readDayFn = readDay) {
-    const end = shiftKey(today, -1);
-    const intakes = [];
-    for (let i = 0; i < 28; i++) {
-      const k = shiftKey(end, -i);
-      const d = readDayFn(k);
-      if (!d.foods.length) continue;
-      const kcal = sumFoods(d.foods).kcal;
-      const ref = d.t && d.t.kcal > 0 ? d.t.kcal : formula;
-      if (kcal >= ref * 0.5) intakes.push(kcal);
-    }
-    const from = shiftKey(end, -34);
-    const pts = (weighIns || []).filter((w) => w.date >= from && w.date <= today && w.weightKg > 0).map((w) => [daysBetween(from, w.date), w.weightKg]);
-    const span = pts.length > 1 ? pts[pts.length - 1][0] - pts[0][0] : 0;
-    const base = { ready: false, days: intakes.length, weighIns: pts.length, span };
-    if (intakes.length < 14 || pts.length < 3 || span < 14) return base;
-    const n = pts.length;
-    const mx = pts.reduce((a, q) => a + q[0], 0) / n;
-    const my = pts.reduce((a, q) => a + q[1], 0) / n;
-    let sxx = 0;
-    let sxy = 0;
-    pts.forEach(([x, y]) => {
-      sxx += (x - mx) * (x - mx);
-      sxy += (x - mx) * (y - my);
+  // Trend weight: an exponential moving average of the weigh-ins (alpha 0.25 per weigh-in), so one
+  // reading cannot whip the targets around. A reading more than 1.2 kg off the trend (plus 0.1 kg for
+  // each extra day since the last weigh-in) only counts a quarter of its excess: water from creatine,
+  // a salty meal or the menstrual cycle. After a gap of more than a week, alpha grows with the gap so the
+  // trend catches up with real change.
+  const TREND_ALPHA = 0.25;
+  const TREND_JUMP_KG = 1.2;
+  function trendSeries(weighIns) {
+    const pts = (weighIns || []).filter((w) => w && isKey(w.date) && w.weightKg > 0).slice().sort((a, b) => a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
+    const out = [];
+    let trend = null;
+    let prevDate = null;
+    pts.forEach((w) => {
+      if (trend == null) {
+        trend = w.weightKg;
+      } else {
+        const gap = Math.max(1, daysBetween(prevDate, w.date));
+        const alpha = gap > 7 ? 1 - Math.pow(1 - TREND_ALPHA, gap / 7) : TREND_ALPHA;
+        const lim = TREND_JUMP_KG + 0.1 * (gap - 1);
+        let dev = w.weightKg - trend;
+        if (Math.abs(dev) > lim) dev = Math.sign(dev) * (lim + (Math.abs(dev) - lim) * 0.25);
+        trend += alpha * dev;
+      }
+      prevDate = w.date;
+      out.push({ date: w.date, kg: w.weightKg, trend });
     });
-    if (!sxx) return base;
-    const slope = sxy / sxx;
-    const avgIntake = intakes.reduce((a, b) => a + b, 0) / intakes.length;
-    const raw = avgIntake - slope * KCAL_PER_KG;
-    const observed = clamp(raw, formula * 0.75, formula * 1.25);
-    const weight = clamp((intakes.length - 7) / 21, 0, 0.8);
-    return { ...base, ready: true, slopeKgWk: slope * 7, avgIntake, observed, clipped: Math.abs(raw - observed) > 1, weight, learned: formula + weight * (observed - formula) };
+    return out;
   }
+  function trendWeightOf(weighIns, fallbackWeightKg) {
+    const s = trendSeries(weighIns);
+    return s.length ? Math.round(s[s.length - 1].trend * 100) / 100 : fallbackWeightKg;
+  }
+  // Median of all pairwise slopes (Theil-Sen): one odd point cannot drag it far.
+  function theilSen(pts) {
+    const s = [];
+    for (let i = 0; i < pts.length; i++) {
+      for (let j = i + 1; j < pts.length; j++) {
+        const dx = pts[j][0] - pts[i][0];
+        if (dx > 0) s.push((pts[j][1] - pts[i][1]) / dx);
+      }
+    }
+    if (!s.length) return null;
+    s.sort((a, b) => a - b);
+    const m = s.length >> 1;
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+  }
+  const LEARN_WINDOW = 28;
+  const LEARN_MIN_DAYS = 14;
+  const LEARN_MIN_WEIGHINS = 4;
+  const LEARN_MIN_SPAN = 14;
+  const LEARN_STEP_WK = 75;
+  const LEARN_SIM_DAYS = 112;
+  const LEARN_RAMP_DAYS = 25;
+  const LEARN_PAUSE_DAYS = 14;
+  // A day counts as fully logged at this many kcal, whatever the day's target was.
+  const completeBarOf = (bmr) => Math.max(1e3, 0.55 * bmr);
+  function pauseRangeOf(pz) {
+    if (!pz || !isKey(pz.from)) return null;
+    const days = Math.max(1, Math.round(Number(pz.days) || LEARN_PAUSE_DAYS));
+    return { from: pz.from, until: shiftKey(pz.from, days - 1) };
+  }
+  // Adaptive daily burn. Intake and weigh-ins share one 28-day window; the weight slope is the
+  // Theil-Sen slope of the smoothed trend; trust (w) ramps from about 0.18 on the first ready day to
+  // 0.8 over about 25 days; and the learned burn moves at most 75 kcal a week. The history is replayed
+  // day by day (up to 112 days back), so the result needs no stored state and is the same on every device.
+  function learnTdee(o) {
+    const formula = o.formula;
+    const bmr = o.bmr > 0 ? o.bmr : formula / 1.4;
+    const today = o.today;
+    const readFn = o.readDayFn || readDay;
+    const bar = completeBarOf(bmr);
+    const reset = isKey(o.startDate) && o.startDate <= today ? o.startDate : null;
+    const pz = pauseRangeOf(o.pause);
+    const inPause = (k) => !!pz && k >= pz.from && k <= pz.until;
+    const back = shiftKey(today, -LEARN_SIM_DAYS);
+    const simFrom = reset && reset > back ? reset : back;
+    const first = shiftKey(simFrom, -LEARN_WINDOW);
+    // One pass over the dates: day keys, logged kcal and pause flags, addressed by index from `first`.
+    const keys = [];
+    for (let k = first; k <= today; k = shiftKey(k, 1)) keys.push(k);
+    const kcal = keys.map((k) => {
+      const d = readFn(k);
+      return d && Array.isArray(d.foods) && d.foods.length ? sumFoods(d.foods).kcal : null;
+    });
+    const paused = keys.map(inPause);
+    const ixOf = (k) => k <= first ? 0 : daysBetween(first, k);
+    const pts = trendSeries(o.weighIns).filter((w) => w.date >= first && w.date <= today && !inPause(w.date)).map((w) => [ixOf(w.date), w.trend]);
+    // Data older than a reset is ignored. After a pause, learning starts again from the day after it.
+    const resetIx = reset ? ixOf(reset) : 0;
+    const afterPauseIx = pz ? ixOf(shiftKey(pz.until, 1)) : 0;
+    const statsOn = (di) => {
+      let from = resetIx;
+      if (pz && keys[di] > pz.until && afterPauseIx > from) from = afterPauseIx;
+      const start = Math.max(from, di - LEARN_WINDOW);
+      const xs = [];
+      let logged = 0;
+      for (let i = start; i < di; i++) {
+        if (paused[i] || kcal[i] == null) continue;
+        logged += 1;
+        if (kcal[i] >= bar) xs.push(kcal[i]);
+      }
+      const win = pts.filter((q) => q[0] >= start && q[0] <= di).map((q) => [q[0] - start, q[1]]);
+      const span = win.length > 1 ? win[win.length - 1][0] - win[0][0] : 0;
+      const st = { ready: false, days: xs.length, logged, weighIns: win.length, span };
+      if (xs.length < LEARN_MIN_DAYS || win.length < LEARN_MIN_WEIGHINS || span < LEARN_MIN_SPAN) return st;
+      const slope = theilSen(win);
+      if (slope == null) return st;
+      const avgIntake = xs.reduce((a, b) => a + b, 0) / xs.length;
+      const raw = avgIntake - slope * KCAL_PER_KG;
+      const observed = clamp(raw, formula * 0.75, formula * 1.25);
+      return { ...st, ready: true, slopeKgWk: slope * 7, avgIntake, raw, observed, clipped: Math.abs(raw - observed) > 1 };
+    };
+    const step = LEARN_STEP_WK / 7;
+    let prev = formula;
+    let readySinceIx = null;
+    let everReady = false;
+    let st = { ready: false, days: 0, logged: 0, weighIns: 0, span: 0 };
+    for (let di = LEARN_WINDOW; di < keys.length; di++) {
+      if (paused[di]) {
+        st = { ready: false, days: 0, logged: 0, weighIns: 0, span: 0, paused: true };
+        continue;
+      }
+      st = statsOn(di);
+      let target = everReady ? prev : formula;
+      if (st.ready) {
+        if (readySinceIx == null) readySinceIx = di;
+        everReady = true;
+        const ramp = Math.min(1, (di - readySinceIx) / LEARN_RAMP_DAYS);
+        const quality = 0.5 * clamp((st.days - LEARN_MIN_DAYS) / 14, 0, 1) + 0.5 * clamp((st.weighIns - LEARN_MIN_WEIGHINS) / 4, 0, 1);
+        st.weight = 0.18 + 0.62 * ramp * (0.6 + 0.4 * quality);
+        target = formula + st.weight * (st.observed - formula);
+      }
+      const next = clamp(target, prev - step, prev + step);
+      st.target = target;
+      st.limited = Math.abs(next - target) > 0.5;
+      prev = next;
+    }
+    const out = {
+      ...st,
+      ready: !!st.ready,
+      active: everReady,
+      holding: everReady && !st.ready,
+      paused: inPause(today),
+      pauseFrom: pz ? pz.from : null,
+      pauseUntil: pz ? pz.until : null,
+      learned: prev,
+      weight: st.weight != null ? st.weight : 0,
+      bar,
+      startDate: reset,
+      readySince: readySinceIx != null ? keys[readySinceIx] : null,
+      need: { days: LEARN_MIN_DAYS, weighIns: LEARN_MIN_WEIGHINS, span: LEARN_MIN_SPAN }
+    };
+    out.lowBurn = !!(st.ready && st.raw < 1.15 * bmr);
+    out.guardrail = !!(st.ready && (st.clipped || out.lowBurn));
+    return out;
+  }
+  const fatMinOf = (sex, kg) => sex === "female" ? Math.max(45, 0.7 * kg) : Math.max(35, 0.5 * kg);
   function buildPlan(p, today, weighIns) {
-    const bmr = bmrOf(p);
+    const trendKg = trendWeightOf(weighIns, p.weightKg);
+    const pe = { ...p, weightKg: trendKg };
+    const bmr = bmrOf(pe);
     const tdeeFormula = bmr * p.activity;
-    const learned = learnTdee(tdeeFormula, today, weighIns);
-    const useLearned = learned.ready && p.adaptive !== false;
+    const learned = learnTdee({ formula: tdeeFormula, bmr, today, weighIns, startDate: p.adaptiveStartDate, pause: p.adaptivePause });
+    const useLearned = learned.active && p.adaptive !== false;
     const tdee = useLearned ? learned.learned : tdeeFormula;
     const rules = PROGRAM_RULES[p.program] || PROGRAM_RULES.recomp;
-    const goal = goalPlan(p, today);
+    const goal = goalPlan(pe, today);
     const dailyDelta = goal ? goal.dailyDelta : rules.base;
-    const ref = proteinRef(p);
-    const bmi = bmiOf(p.weightKg, p.heightCm);
+    const ref = proteinRef(pe);
+    const bmi = bmiOf(trendKg, p.heightCm);
     return {
       bmr,
       tdeeFormula,
@@ -2318,26 +2444,61 @@ react-dom/cjs/react-dom-client.production.js:
       bmi,
       bmiCls: bmiClass(bmi),
       healthy: healthyRange(p.heightCm),
-      fatMin: Math.max(35, 0.5 * p.weightKg),
+      fatMin: fatMinOf(p.sex, trendKg),
       floor: KCAL_FLOOR[p.sex] || 1200,
       program: p.program,
       proteinLevel: p.proteinLevel === "budget" ? "budget" : "full",
-      weightKg: p.weightKg
+      sex: p.sex,
+      weightKg: trendKg,
+      trendKg,
+      profileKg: p.weightKg,
+      weighInCount: (weighIns || []).filter((w) => w && w.weightKg > 0).length
     };
   }
   const ppkFor = (m, plan) => plan && plan.proteinLevel === "budget" && m.bppk ? m.bppk : m.ppk;
+  // Macro split.
+  // "fat" mode (every program except sculpt): protein from the reference weight, capped at 35% of
+  // calories; fat is a share of calories with a floor; carbs take the rest. If carbs would fall below
+  // max(120 g, 30% of calories), protein is trimmed toward Budget level (down to 1.4 g/kg) first.
+  // "sculpt" mode: protein from the reference weight, fat a steady 25-28% of calories (never below the
+  // floor, never above 32% unless the floor needs it), carbs take the rest.
   function macroSplit(kcal, ppk, mode, share, refKg, fatMin) {
-    const protein = ppk * refKg;
+    let protein = ppk * refKg;
     let fat;
     let carbs;
     let fatFloored = false;
-    if (mode === "fat") {
+    let proteinCapped = false;
+    let proteinTrimmed = false;
+    if (mode === "sculpt") {
+      fat = share * kcal / 9;
+      if (fat < fatMin) {
+        fat = fatMin;
+        fatFloored = true;
+      }
+      fat = Math.min(fat, Math.max(fatMin, 0.32 * kcal / 9));
+      carbs = (kcal - protein * 4 - fat * 9) / 4;
+    } else if (mode === "fat") {
+      const cap = 0.35 * kcal / 4;
+      if (protein > cap) {
+        protein = cap;
+        proteinCapped = true;
+      }
       fat = kcal * share / 9;
       if (fat < fatMin) {
         fat = fatMin;
         fatFloored = true;
       }
       carbs = (kcal - protein * 4 - fat * 9) / 4;
+      const carbMin = Math.max(120, 0.3 * kcal / 4);
+      if (carbs < carbMin) {
+        const floorP = Math.min(protein, 1.4 * refKg);
+        const cut = Math.min(protein - floorP, carbMin - carbs);
+        if (cut > 0) {
+          protein -= cut;
+          carbs += cut;
+          proteinTrimmed = true;
+        }
+      }
     } else {
       carbs = kcal * share / 4;
       fat = (kcal - protein * 4 - carbs * 4) / 9;
@@ -2347,7 +2508,7 @@ react-dom/cjs/react-dom-client.production.js:
         carbs = (kcal - protein * 4 - fat * 9) / 4;
       }
     }
-    return { protein, carbs: Math.max(0, carbs), fat, fatFloored };
+    return { protein, carbs: Math.max(0, carbs), fat, fatFloored, proteinCapped, proteinTrimmed };
   }
   function dayTargets(plan, k, typeFn, dayObj) {
     const typeOf2 = typeFn || ((x) => dayTypeOf(readDay(x), x));
@@ -2379,7 +2540,7 @@ react-dom/cjs/react-dom-client.production.js:
     }
     const finalK = Math.max(plan.floor, kcal + add);
     add = finalK - kcal;
-    return { kcal: finalK, protein: s.protein, carbs: Math.max(0, s.carbs + add / 4), fat: s.fat, fatFloored: s.fatFloored, dayType: dt, shift, avg, delta: kcal - plan.tdee, floored, ppk, mode: m.mode, share: m.share, actAdd: add, actBurn, appTotal };
+    return { kcal: finalK, protein: s.protein, carbs: Math.max(0, s.carbs + add / 4), fat: s.fat, fatFloored: s.fatFloored, proteinCapped: s.proteinCapped, proteinTrimmed: s.proteinTrimmed, dayType: dt, shift, avg, delta: kcal - plan.tdee, floored, ppk, mode: m.mode, share: m.share, actAdd: add, actBurn, appTotal };
   }
   function cycleTargets(plan) {
     const avg = plan.tdee + plan.dailyDelta;
@@ -2491,7 +2652,7 @@ react-dom/cjs/react-dom-client.production.js:
     return (plan.dailyDelta || 0) * 7 / KCAL_PER_KG;
   }
   function weeklyReview({ profile, plan, today, measures, readDayFn = readDay, targetFn, weeks = 12 }) {
-    const unit = profile && profile.units;
+    const unit = profile && profile.unit;
     const tFn = targetFn || ((k) => {
       const t2 = dayTargets(plan, k);
       return { kcal: t2.kcal, p: t2.protein };
@@ -2644,8 +2805,8 @@ react-dom/cjs/react-dom-client.production.js:
     byRegion: { US: "orange", CA: "orange", UK: "orange" },
     def: "white",
     list: [
-      { id: "white", label: "White or cream", short: "white", raw: [105, 0.7, 24.3, 0.5], mic: { va: 2, fib: 3.5 }, src: "Philippine Food Composition Table (white sweet potato)" },
-      { id: "yellow", label: "Yellow", short: "yellow", raw: [105, 0.7, 24.3, 0.5], mic: { va: 40, fib: 3.5 }, src: "Philippine Food Composition Table (white sweet potato)", note: "Vitamin A for yellow flesh is an estimate: the International Potato Center found yellow-fleshed roots have only small amounts of beta-carotene, far below orange ones." },
+      { id: "white", label: "White or cream", short: "white", raw: [105, 0.7, 24.3, 0.5], y: { boiled: 1.09 }, mic: { va: 2, fib: 3.5 }, src: "Philippine Food Composition Table (white sweet potato)" },
+      { id: "yellow", label: "Yellow", short: "yellow", raw: [105, 0.7, 24.3, 0.5], y: { boiled: 1.09 }, mic: { va: 40, fib: 3.5 }, src: "Philippine Food Composition Table (white sweet potato)", note: "Vitamin A for yellow flesh is an estimate: the International Potato Center found yellow-fleshed roots have only small amounts of beta-carotene, far below orange ones." },
       { id: "orange", label: "Orange", short: "orange", note: "Orange flesh is rich in beta-carotene, which your body turns into vitamin A." }
     ]
   };
@@ -2916,7 +3077,8 @@ react-dom/cjs/react-dom-client.production.js:
       lines.push(`${food.n}, ${label}: ${perLine(per)} per 100 g (${src}).`);
       if (food.yld && (fm[0] === "dry" || fm[0] === "raw")) cooked = g * food.yld;
     } else if (food.cook) {
-      const m = methodOf(food, opt.method);
+      const m0 = methodOf(food, opt.method);
+      const m = ty && ty.y && ty.y[m0.id] ? { ...m0, y: ty.y[m0.id] } : m0;
       const raw = food.raw;
       label = m.id === "raw" ? "raw" : m.short || lowerFirst(m.label);
       const tab = food.tab && (food.tab[m.id] || m.tabAs && food.tab[m.tabAs]);
@@ -2936,7 +3098,13 @@ react-dom/cjs/react-dom-client.production.js:
           if (m.bc) bits.push(`the coating adds ${m.bc} g of carbs per 100 g`);
           lines.push(`${m.label}: ${bits.join(", ")}. That gives ${perLine(per)} per 100 g.`);
         }
-        if (opt.weighed === "raw") {
+        if (opt.weighed === "raw" && tab) {
+          const net = per[0] - 9 * m.oil - 4 * ((m.bc || 0) + (m.bp || 0));
+          const yEff = net > 1 ? clamp((raw[0] - 9 * raw[3] * (1 - m.fr)) / net, 0.4, 3.5) : m.y / (m.dil || 1);
+          cooked = g * yEff;
+          tot = { kcal: per[0] * cooked / 100, p: per[1] * cooked / 100, c: per[2] * cooked / 100, f: per[3] * cooked / 100 };
+          lines.push(`You weighed it raw: ${r0(g)} g raw cooks to about ${r0(cooked)} g. Sculpt uses the measured values for the cooked food, so weighing it raw or cooked gives the same total.`);
+        } else if (opt.weighed === "raw") {
           const dil = m.dil || 1;
           cooked = g * m.y / dil;
           const fatLost = raw[3] * (1 - m.fr) * g / 100;
@@ -3887,22 +4055,88 @@ react-dom/cjs/react-dom-client.production.js:
       mic: mic ? Object.fromEntries(MICRO_KEYS.map((k) => [k, Math.round((mic[k] || 0) * 1e3) / 1e3])) : null
     };
   }
-  function recipeTotals(items) {
+  // How a pot was cooked decides how much water stays in it. Nobody has to weigh a 3-9 kg pot.
+  const COOK_STYLES = [
+    { id: "grain", label: "Rice & grains", note: "Rice, jollof, pasta, beans: the grain soaks up water, and water that boils off or is drained is left out." },
+    { id: "stew", label: "Stew or sauce", note: "Thick stews, tomato sauce, fried cabbage, njama njama, garden egg soup: about a quarter of the water cooks off." },
+    { id: "soup", label: "Soup or broth", note: "Brothy soups and pots with potatoes, yam or plantain: about 15% of the water cooks off." },
+    { id: "pan", label: "Quick pan dish", note: "Egg sauce, stir-fries: about 10% of the moisture cooks off." }
+  ];
+  const STYLE_LOSS = { stew: 0.25, soup: 0.15, pan: 0.1 };
+  const RECIPE_MODEL = 2;
+  const MEAT_CATS = ["Meat and poultry", "Fish and seafood"];
+  const VEG_CATS = ["Vegetables and leaves", "Fruit"];
+  const styleOf = (s) => COOK_STYLES.some((x) => x.id === s) ? s : null;
+  const recipeFoodOf = (it) => {
+    const id = it && it.ref && it.ref.id;
+    return id && FOOD_INDEX[id] || null;
+  };
+  const itemGrams = (it) => it.grams != null ? Number(it.grams) || 0 : Number(it.cooked) || 0;
+  const moistureOf = (it) => Math.max(0, itemGrams(it) * 0.99 - (it.p || 0) - (it.c || 0) - (it.f || 0));
+  // A dry starch (rice, pasta, oats, dry beans) at its cooked weight using today's yield. A food no
+  // longer in the database keeps the yield frozen when it was added.
+  function starchCooked(it) {
+    const food = recipeFoodOf(it);
+    const g = itemGrams(it);
+    const opt = it.ref && it.ref.opt || {};
+    if (food && food.forms && food.yld) return opt.form === "dry" || opt.form === "raw" ? g * food.yld : null;
+    if (!food && (it.cooked || 0) > g + 1) return it.cooked;
+    return null;
+  }
+  function itemKind(it) {
+    const id = it.ref && it.ref.id;
+    const food = recipeFoodOf(it);
+    if (id === "pot-water") return "water";
+    if (id && /-oil$/.test(id)) return "oil";
+    if (starchCooked(it) != null) return "starch";
+    if (food && (food.cook === "tuber" || food.cook === "plantain") || it.cat === "Roots, tubers and plantain") return "tuber";
+    if (MEAT_CATS.includes(it.cat)) return "meat";
+    if (VEG_CATS.includes(it.cat)) return "veg";
+    return "other";
+  }
+  // Meat and fish in a rice pot: about 0.75 of the weight when it went in raw, today's cooking yield
+  // when a cooking method was picked.
+  function meatCooked(it) {
+    const food = recipeFoodOf(it);
+    const g = itemGrams(it);
+    const opt = it.ref && it.ref.opt || {};
+    if (food && food.cook) {
+      if (!opt.method || opt.method === "raw") return g * 0.75;
+      if (opt.weighed === "raw") return computeFood(food, opt).cookedGrams;
+    }
+    return g;
+  }
+  function suggestCookStyle(items) {
+    const list = items || [];
+    if (!list.length) return "stew";
+    const kinds = list.map(itemKind);
+    if (kinds.includes("starch")) return "grain";
+    if (kinds.includes("tuber")) return "soup";
+    let water = 0;
+    let solids = 0;
+    list.forEach((it, i) => {
+      if (kinds[i] === "water") water += itemGrams(it);
+      else solids += itemGrams(it);
+    });
+    if (!water && solids <= 1500) return "pan";
+    if (water >= 0.6 * solids) return "soup";
+    return "stew";
+  }
+  function recipeTotals(items, style0) {
+    const list = items || [];
     const tot = { kcal: 0, p: 0, c: 0, f: 0 };
     const mic = microZero();
     let micKcal = 0;
     let oilKcal = 0;
-    let cooked = 0;
     let put = 0;
     let water = 0;
     const grp = { vegG: 0, fruitG: 0, greens: false, legumes: false, fish: false, dairy: false };
-    (items || []).forEach((it) => {
+    list.forEach((it) => {
       tot.kcal += it.kcal || 0;
       tot.p += it.p || 0;
       tot.c += it.c || 0;
       tot.f += it.f || 0;
-      cooked += it.cooked || 0;
-      put += it.grams != null ? it.grams : it.cooked || 0;
+      put += itemGrams(it);
       const id = it.ref && it.ref.id;
       if (id === "pot-water") water += it.grams || 0;
       if (id && /-oil$/.test(id)) oilKcal += it.kcal || 0;
@@ -3921,20 +4155,48 @@ react-dom/cjs/react-dom-client.production.js:
       if (id && MICRO_DAIRY.includes(id)) grp.dairy = true;
     });
     const base = tot.kcal - oilKcal;
-    const hasWater = (items || []).some((it) => it.ref && it.ref.id === "pot-water");
-    const inPot = put - water;
-    let soak = 0;
+    const hasWater = list.some((it) => it.ref && it.ref.id === "pot-water");
+    const style = styleOf(style0) || suggestCookStyle(list);
+    let starchG = 0;
+    let starchCk = 0;
+    let vegG = 0;
+    let vegM = 0;
     let juice = 0;
-    (items || []).forEach((it) => {
-      const id = it.ref && it.ref.id;
-      if (id === "pot-water") return;
-      const g = it.grams != null ? it.grams : it.cooked || 0;
-      const ck = it.cooked || 0;
-      if (ck > g + 1) soak += ck - g;
-      else if (it.cat !== "Meat and poultry" && it.cat !== "Fish and seafood") juice += Math.max(0, g * 0.99 - (it.p || 0) - (it.c || 0) - (it.f || 0));
+    let moist = 0;
+    let meatCk = 0;
+    let otherG = 0;
+    list.forEach((it) => {
+      const kind = itemKind(it);
+      const g = itemGrams(it);
+      if (kind === "water") return;
+      if (kind === "starch") {
+        starchG += g;
+        starchCk += starchCooked(it);
+        return;
+      }
+      const m = moistureOf(it);
+      if (kind !== "meat") juice += m;
+      if (kind !== "oil") moist += m;
+      if (kind === "veg") {
+        vegG += g;
+        vegM += m;
+      } else if (kind === "meat") meatCk += meatCooked(it);
+      else otherG += g;
     });
+    const soak = Math.max(0, starchCk - starchG);
     const extra = Math.max(0, soak - water - juice);
-    return { tot, mic, micShare: base > 0 ? micKcal / base : 0, cooked: put + extra, hasWater, water, inPot, soak, juice, extra, grp };
+    let cooked;
+    if (style === "grain") {
+      // The grain reaches its cooked weight; vegetable juice tops it up first when the recorded water is short.
+      const vegUsed = Math.max(0, Math.min(vegM, soak - water));
+      const vegCk = Math.max(vegG - vegM, 0.85 * vegG - vegUsed);
+      cooked = starchCk + vegCk + meatCk + otherG;
+    } else {
+      const loss = STYLE_LOSS[style] || 0;
+      const wet = style === "pan" ? water + moist : water + vegM;
+      cooked = put + extra - loss * wet;
+    }
+    return { tot, mic, micShare: base > 0 ? micKcal / base : 0, cooked: Math.max(0, cooked), style, put, hasWater, water, inPot: put - water, soak, juice, extra, grp };
   }
   function recipeFoodWeight(d, pots) {
     if (d.mode === "plates") return 0;
@@ -3946,7 +4208,7 @@ react-dom/cjs/react-dom-client.production.js:
     return Math.max(0, num(d.weight) || 0);
   }
   function buildRecipe(d, pots) {
-    const T = recipeTotals(d.items);
+    const T = recipeTotals(d.items, d.cookStyle);
     const byPlate = d.mode === "plates";
     const plates = byPlate ? Math.round(num(d.servings) || 0) : 0;
     if (byPlate && !(plates >= 1)) return null;
@@ -3975,7 +4237,10 @@ react-dom/cjs/react-dom-client.production.js:
       per100,
       mic,
       grp,
-      total: { kcal: r1(T.tot.kcal), p: r1(T.tot.p), c: r1(T.tot.c), f: r1(T.tot.f) }
+      total: { kcal: r1(T.tot.kcal), p: r1(T.tot.p), c: r1(T.tot.c), f: r1(T.tot.f) },
+      cookStyle: styleOf(d.cookStyle),
+      style: T.style,
+      model: RECIPE_MODEL
     };
   }
   const getPots = () => Array.isArray(store.get("pots")) ? store.get("pots") : [];
@@ -3985,7 +4250,7 @@ react-dom/cjs/react-dom-client.production.js:
     return pot;
   }
   const deletePot = (id) => store.set("pots", getPots().filter((x) => x.id !== id));
-  const blankRecipe = () => ({ id: null, name: "", items: [], mode: "weighed", weight: "", potId: null, full: "", servings: "" });
+  const blankRecipe = () => ({ id: null, name: "", items: [], mode: "weighed", weight: "", potId: null, full: "", servings: "", cookStyle: null, weighOpen: false, fixToday: false });
   const recipeDraftFrom = (rc) => ({
     id: rc.id,
     name: rc.name,
@@ -3994,8 +4259,67 @@ react-dom/cjs/react-dom-client.production.js:
     weight: rc.mode === "plates" || rc.estimated ? "" : String(rc.weight || ""),
     potId: null,
     full: "",
-    servings: rc.mode === "plates" ? String(rc.servings || "") : ""
+    servings: rc.mode === "plates" ? String(rc.servings || "") : "",
+    cookStyle: styleOf(rc.cookStyle),
+    weighOpen: !(rc.mode === "plates" || rc.estimated),
+    fixToday: false
   });
+  // Saved recipes from before the cooking-style model get their weight and values per 100 g worked out
+  // again from their own ingredients. The old numbers stay on the recipe under "legacy". Recipes
+  // weighed on a scale keep their weight. Food already logged never changes.
+  function migrateRecipes() {
+    const list = store.get("recipes");
+    if (!Array.isArray(list) || !list.length) return { updated: 0, errors: [] };
+    let updated = 0;
+    const errors = [];
+    const out = list.map((rc) => {
+      try {
+        if (!rc || typeof rc !== "object" || !Array.isArray(rc.items) || rc.model === RECIPE_MODEL) return rc;
+        const plates = rc.mode === "plates";
+        if (!plates && rc.estimated !== true) return { ...rc, model: RECIPE_MODEL };
+        const nr = buildRecipe(recipeDraftFrom(rc), []);
+        if (!nr) return { ...rc, model: RECIPE_MODEL };
+        updated += 1;
+        return { ...rc, ...nr, id: rc.id, name: rc.name || nr.name, legacy: { weight: rc.weight, per100: rc.per100 } };
+      } catch (e) {
+        errors.push(String(e && e.message || e));
+        return rc;
+      }
+    });
+    if (updated || out.some((rc, i) => rc !== list[i])) store.set("recipes", out);
+    return { updated, errors };
+  }
+  // The weekly check-in used to save weigh-ins without updating the profile weight. Bring the profile
+  // up to the newest weigh-in once, exactly as the daily check-in would have.
+  function migrateProfileWeight() {
+    const p = store.get("profile");
+    if (!p || typeof p !== "object" || !(p.weightKg > 0) || p.weightSync === 2) return false;
+    const newest = store.keys("measure:").map((k) => ({ d: k.slice(8), m: store.get(k) })).filter((x) => isKey(x.d) && x.m && x.m.weightKg > 0).sort((a, b) => a.d < b.d ? -1 : a.d > b.d ? 1 : 0).pop();
+    const next = { ...p, weightSync: 2 };
+    if (newest && (!isKey(p.createdAt) || newest.d >= p.createdAt) && Math.abs(newest.m.weightKg - p.weightKg) >= 0.05) next.weightKg = newest.m.weightKg;
+    store.set("profile", next);
+    return next.weightKg !== p.weightKg;
+  }
+  function runMigrations() {
+    const report = { recipes: 0, profileWeight: false, errors: [] };
+    try {
+      report.profileWeight = migrateProfileWeight();
+    } catch (e) {
+      report.errors.push(String(e && e.message || e));
+    }
+    try {
+      const r = migrateRecipes();
+      report.recipes = r.updated;
+      report.errors = report.errors.concat(r.errors);
+    } catch (e) {
+      report.errors.push(String(e && e.message || e));
+    }
+    try {
+      if (typeof window !== "undefined") window.__sculptMigration = report;
+    } catch (e) {
+    }
+    return report;
+  }
   const GLUTE_SLOTS = [
     {
       id: "thrust",
@@ -4050,8 +4374,225 @@ react-dom/cjs/react-dom-client.production.js:
       }
     }
   ];
+  // Three-day glute split for the gym: progressive glute hypertrophy plus back and shoulder work for an
+  // hourglass shape. Other equipment keeps the single four-exercise glute session.
+  const slotWith = (slot, patch) => ({ ...slot, ...patch });
+  const GS = {};
+  GLUTE_SLOTS.forEach((s) => {
+    GS[s.id] = s;
+  });
+  const GLUTE_SPLIT = [
+    {
+      id: "g1",
+      name: "Day 1: Heavy glutes + back",
+      focus: "Heavy hip thrusts and hinges build the glutes. Back work widens your upper body, so your waist looks smaller.",
+      slots: [
+        slotWith(GS.thrust, { target: "4 × 8–12" }),
+        slotWith(GS.hinge, { target: "3 × 8–10" }),
+        {
+          id: "abduct-seat",
+          muscle: "Gluteus medius and minimus (upper shelf)",
+          target: "3 × 15–20",
+          rest: 60,
+          tempo: "1-1-2-0: out in 1 second, hold 1, return over 2",
+          v: {
+            gym: { id: "abduction-machine", name: "Seated Hip Abduction", cue: "Sit tall or lean slightly forward. Press your knees out against the pads and control the way back." },
+            dumbbells: GS.abduct.v.dumbbells,
+            bands: GS.abduct.v.bands,
+            bodyweight: GS.abduct.v.bodyweight
+          }
+        },
+        {
+          id: "g-pulldown",
+          muscle: "Back (lats): a wider back makes the waist look smaller",
+          target: "3 × 10–12",
+          rest: 90,
+          tempo: "1-1-2-0: pull in 1 second, squeeze 1, return over 2",
+          v: {
+            gym: { id: "g-lat-pulldown", name: "Lat Pulldown", cue: "Pull the bar to your upper chest, driving your elbows down and back. Stay tall; don't lean far back." },
+            dumbbells: { id: "g-db-pullover", name: "Dumbbell Pullover", cue: "Upper back across a bench. Lower the dumbbell behind your head with slightly bent arms, then pull it back over your chest." },
+            bands: { id: "g-pulldown-band", name: "Banded Pulldown", cue: "Anchor the band high. Kneel and pull your elbows down to your sides." },
+            bodyweight: { id: "g-prone-pull", name: "Lying Lat Pull", cue: "Face down, arms overhead. Lift your arms slightly and pull your elbows down to your sides." }
+          }
+        },
+        {
+          id: "g-row",
+          muscle: "Upper back and posture",
+          target: "3 × 10–12",
+          rest: 90,
+          tempo: "1-1-2-0: pull in 1 second, squeeze 1, return over 2",
+          v: {
+            gym: { id: "g-cable-row", name: "Seated Cable Row", cue: "Sit tall and pull the handle to your belly, squeezing your shoulder blades together." },
+            dumbbells: { id: "g-db-row", name: "One-Arm Dumbbell Row", cue: "Hand and knee on a bench. Pull the dumbbell to your hip, not your chest." },
+            bands: { id: "g-row-band", name: "Banded Row", cue: "Anchor the band at chest height. Pull your elbows back past your ribs." },
+            bodyweight: { id: "g-table-row", name: "Table Row", cue: "Lie under a sturdy table, grip the edge and pull your chest up to it. Test the table first." }
+          }
+        }
+      ]
+    },
+    {
+      id: "g2",
+      name: "Day 2: Glute shaping + shoulders",
+      focus: "Single-leg and kickback work shapes the glutes. Rounder shoulders balance the hips for an hourglass line.",
+      slots: [
+        slotWith(GS.split, { target: "3 × 10–12 per leg" }),
+        {
+          id: "g-kickback",
+          muscle: "Gluteus maximus (upper and side)",
+          target: "3 × 12–15 per leg",
+          rest: 60,
+          tempo: "1-1-2-0: kick back in 1 second, squeeze 1, return over 2",
+          v: {
+            gym: { id: "g-kickback-cable", name: "Cable Glute Kickback", cue: "Ankle strap on, hips square, slight forward lean. Kick back and slightly out without arching your lower back." },
+            dumbbells: { id: "g-kickback-db", name: "Dumbbell Donkey Kick", cue: "On all fours with a light dumbbell behind one knee. Drive the sole of your foot up toward the ceiling." },
+            bands: { id: "g-kickback-band", name: "Banded Kickback", cue: "Band around both feet, on all fours or standing. Kick back and squeeze at the top." },
+            bodyweight: { id: "g-donkey-kick", name: "Donkey Kicks", cue: "On all fours, knee bent. Push your heel up to the ceiling and squeeze; don't arch your back." }
+          }
+        },
+        {
+          id: "g-shoulder",
+          muscle: "Shoulders: rounder delts balance the hips",
+          target: "3 × 10–12",
+          rest: 90,
+          tempo: "2-0-1-0: lower for 2 seconds, press up smoothly",
+          v: {
+            gym: { id: "g-db-ohp", name: "Dumbbell Shoulder Press", cue: "Seated with your back supported. Press up and slightly in, then lower to ear height." },
+            dumbbells: { id: "g-db-ohp", name: "Dumbbell Shoulder Press", cue: "Seated or standing. Press up and slightly in, then lower to ear height." },
+            bands: { id: "g-ohp-band", name: "Banded Shoulder Press", cue: "Stand on the band and press the ends straight overhead." },
+            bodyweight: { id: "g-pike-pushup", name: "Pike Push-up", cue: "Hips high, lower your head toward the floor between your hands." }
+          }
+        },
+        {
+          id: "g-lateral",
+          muscle: "Side shoulders (width)",
+          target: "3 × 12–15",
+          rest: 60,
+          tempo: "1-1-2-0: raise in 1 second, hold 1, lower over 2",
+          v: {
+            gym: { id: "g-lateral-raise", name: "Lateral Raise", cue: "Light dumbbells, soft elbows. Raise out to the side to shoulder height, leading with your elbows." },
+            dumbbells: { id: "g-lateral-raise", name: "Lateral Raise", cue: "Light dumbbells, soft elbows. Raise out to the side to shoulder height, leading with your elbows." },
+            bands: { id: "g-lateral-band", name: "Banded Lateral Raise", cue: "Stand on the band and raise your arms out to the side to shoulder height." },
+            bodyweight: { id: "g-lateral-bottle", name: "Water-Bottle Lateral Raise", cue: "A full bottle in each hand. Raise out to the side slowly to shoulder height." }
+          }
+        },
+        {
+          id: "g-incline",
+          muscle: "Upper chest and front shoulders",
+          target: "3 × 10–12",
+          rest: 90,
+          tempo: "2-0-1-0: lower for 2 seconds, press up smoothly",
+          v: {
+            gym: { id: "g-incline-db", name: "Incline Dumbbell Press", cue: "Bench at 30–45°. Lower the dumbbells beside your upper chest, then press them up together." },
+            dumbbells: { id: "g-incline-db", name: "Incline Dumbbell Press", cue: "Bench or sofa back at 30–45°. Lower beside your upper chest, then press up together." },
+            bands: { id: "g-incline-band", name: "Banded Incline Press", cue: "Band behind your back, step forward and press up and out at a slight upward angle." },
+            bodyweight: { id: "g-incline-pushup", name: "Incline Push-up", cue: "Hands on a table or step, body straight. Lower your chest to the edge and push away." }
+          }
+        }
+      ]
+    },
+    {
+      id: "g3",
+      name: "Day 3: Glutes + hamstrings",
+      focus: "Hip thrusts again, then the hamstrings and side glutes for a full, lifted shape.",
+      slots: [
+        slotWith(GS.thrust, { target: "4 × 8–10" }),
+        {
+          id: "g-legpress",
+          muscle: "Glutes and inner thighs",
+          target: "3 × 10–12",
+          rest: 90,
+          tempo: "3-0-1-0: lower for 3 seconds, push up smoothly",
+          v: {
+            gym: { id: "g-legpress-high", name: "High & Wide Leg Press", cue: "Feet high and wide on the platform, toes slightly out. Lower until your hips are about to lift off, then drive through your heels." },
+            dumbbells: { id: "g-sumo-squat-db", name: "Dumbbell Sumo Squat", cue: "Wide stance, toes out, one heavy dumbbell held between your legs. Sit straight down and push your knees out." },
+            bands: { id: "g-sumo-band", name: "Banded Sumo Squat", cue: "Wide stance on the band, ends at your shoulders. Sit down between your heels and push your knees out." },
+            bodyweight: { id: "g-sumo-bw", name: "Sumo Squat", cue: "Wide stance, toes out. Take 3 seconds down and squeeze your glutes at the top." }
+          }
+        },
+        {
+          id: "g-backext",
+          muscle: "Glutes and hamstrings",
+          target: "3 × 12–15",
+          rest: 60,
+          tempo: "2-1-1-0: lower for 2 seconds, squeeze 1 at the top",
+          v: {
+            gym: { id: "g-backext-45", name: "Glute 45° Back Extension", cue: "Toes turned out, upper back slightly rounded. Hinge down at the hips, then squeeze your glutes to come up; don't arch your lower back." },
+            dumbbells: { id: "g-bstance-rdl", name: "B-Stance Dumbbell RDL", cue: "Most of your weight on the front foot, back toes just touching. Push your hips back and squeeze up." },
+            bands: { id: "g-pullthrough-band", name: "Banded Pull-Through", cue: "Band anchored low behind you, held between your legs. Hinge back, then drive your hips forward." },
+            bodyweight: { id: "g-reverse-hyper", name: "Bench Reverse Hyper", cue: "Hips on the edge of a bench or bed, legs hanging. Lift your legs to hip height with your glutes." }
+          }
+        },
+        {
+          id: "g-legcurl",
+          muscle: "Hamstrings",
+          target: "3 × 10–12",
+          rest: 60,
+          tempo: "1-1-3-0: curl in 1 second, squeeze 1, lower over 3",
+          v: {
+            gym: { id: "g-leg-curl", name: "Leg Curl", cue: "Seated or lying. Curl your heels toward your glutes, pause, then lower slowly." },
+            dumbbells: { id: "g-db-leg-curl", name: "Dumbbell Leg Curl", cue: "Face down, a light dumbbell between your feet. Curl your heels up slowly." },
+            bands: { id: "g-band-leg-curl", name: "Banded Leg Curl", cue: "Band anchored low, looped round your ankle. Curl your heel toward your glutes." },
+            bodyweight: { id: "g-slider-curl", name: "Sliding Leg Curl", cue: "On your back, heels on a towel on a smooth floor. Lift your hips and slide your heels in and out." }
+          }
+        },
+        slotWith(GS.abduct, { target: "3 × 15–20" })
+      ]
+    }
+  ];
+  const ALL_GLUTE_SLOTS = (() => {
+    const seen = {};
+    const out = [];
+    [GLUTE_SLOTS, ...GLUTE_SPLIT.map((d) => d.slots)].forEach((list) => list.forEach((s) => {
+      if (!seen[s.id]) {
+        seen[s.id] = true;
+        out.push(s);
+      }
+    }));
+    return out;
+  })();
+  const splitIdsOf = (slots) => new Set(slots.reduce((a, s) => a.concat(Object.keys(s.v).map((eq) => s.v[eq].id)), []));
+  const SPLIT_UNIQUE = {};
+  GLUTE_SPLIT.forEach((day) => {
+    const mine = splitIdsOf(day.slots);
+    const others = splitIdsOf(GLUTE_SPLIT.filter((x) => x.id !== day.id).reduce((a, x) => a.concat(x.slots), []));
+    SPLIT_UNIQUE[day.id] = new Set([...mine].filter((id) => !others.has(id)));
+  });
+  function splitDayOf(d) {
+    if (!d) return null;
+    if (d.gluteDay && GLUTE_SPLIT.some((x) => x.id === d.gluteDay)) return d.gluteDay;
+    const keys = Object.keys(d.lifts || {}).filter((k) => (d.lifts[k] || []).length);
+    let best = null;
+    let bestN = 0;
+    GLUTE_SPLIT.forEach((day) => {
+      const n = keys.filter((k) => SPLIT_UNIQUE[day.id].has(k)).length;
+      if (n > bestN) {
+        best = day.id;
+        bestN = n;
+      }
+    });
+    return best;
+  }
+  // Today's split day: what you picked or trained today, else the day after your last split session.
+  function suggestSplitDay(today) {
+    const own = splitDayOf(readDay(today));
+    if (own) return own;
+    for (let i = 1; i <= 21; i++) {
+      const s = splitDayOf(readDay(shiftKey(today, -i)));
+      if (s) {
+        const idx = GLUTE_SPLIT.findIndex((x) => x.id === s);
+        return GLUTE_SPLIT[(idx + 1) % GLUTE_SPLIT.length].id;
+      }
+    }
+    return GLUTE_SPLIT[0].id;
+  }
+  const usesSplit = (profile) => (profile && profile.equipment || "gym") === "gym";
+  function gluteSlotsFor(profile, today) {
+    if (!usesSplit(profile)) return GLUTE_SLOTS;
+    const id = suggestSplitDay(today);
+    return (GLUTE_SPLIT.find((x) => x.id === id) || GLUTE_SPLIT[0]).slots;
+  }
   const VARIANTS = {};
-  GLUTE_SLOTS.forEach((s) => Object.keys(s.v).forEach((eq) => {
+  ALL_GLUTE_SLOTS.forEach((s) => Object.keys(s.v).forEach((eq) => {
     if (!VARIANTS[s.v[eq].id]) VARIANTS[s.v[eq].id] = { ...s.v[eq], slot: s.id };
   }));
   const STRENGTH_A = [
@@ -5144,6 +5685,8 @@ react-dom/cjs/react-dom-client.production.js:
     split: ["glutes", "quads"],
     abduct: ["gluteMed"]
   };
+  Object.assign(MQ_FOR, { "g-pulldown": MQ_FOR["m-pulldown"], "g-row": MQ_FOR["m-row"], "g-shoulder": { gym: "ohp-db", dumbbells: "ohp-db", bands: "ohp-band", bodyweight: "pike" } });
+  Object.assign(MQ_MUSCLES, { "abduct-seat": ["gluteMed"], "g-pulldown": ["lats", "biceps"], "g-row": ["lats", "upperBack", "biceps"], "g-kickback": ["glutes"], "g-shoulder": ["delts", "triceps"], "g-lateral": ["delts"], "g-incline": ["chest", "delts", "triceps"], "g-legpress": ["glutes", "quads"], "g-backext": ["glutes", "hamstrings", "lowerBack"], "g-legcurl": ["hamstrings"] });
   const MQ_NAMES = { quads: "Quads", glutes: "Glutes", gluteMed: "Side glutes", hamstrings: "Hamstrings", chest: "Chest", delts: "Shoulders", triceps: "Triceps", biceps: "Biceps", lats: "Lats", upperBack: "Upper back", lowerBack: "Lower back", abs: "Abs", obliques: "Obliques", calves: "Calves" };
   const mqAnimKey = (slotId, equip) => MQ_FOR[slotId] && (MQ_FOR[slotId][equip] || null) || null;
   function parseTempo(t2) {
@@ -5312,14 +5855,14 @@ react-dom/cjs/react-dom-client.production.js:
       goal: null
     };
   }
-  function profileFromForm(form, prev, today) {
+  function profileFromForm(form, prev, today, trendKg) {
     const d = draftProfile(form);
     const p = { ...prev || {}, ...d, weightKg: Math.round(d.weightKg * 100) / 100, heightCm: Math.round(d.heightCm * 10) / 10, adaptive: prev ? prev.adaptive !== false : true };
     const gk = goalKgOf(form);
     if (form.program !== "maintain" && form.goalOn && gk >= 30 && gk <= 300) {
       const kg = Math.round(gk * 100) / 100;
       const same = prev && prev.goal && Math.abs(prev.goal.kg - kg) < 0.01 && prev.goal.months === form.months;
-      p.goal = same ? prev.goal : { kg, months: form.months, startDate: today, startKg: p.weightKg };
+      p.goal = same ? prev.goal : { kg, months: form.months, startDate: today, startKg: trendKg > 0 && prev && Math.abs(p.weightKg - prev.weightKg) < 0.1 ? trendKg : p.weightKg };
     } else {
       p.goal = null;
     }
@@ -5351,24 +5894,29 @@ react-dom/cjs/react-dom-client.production.js:
   function ProgramPicker({ value, onChange, sex }) {
     return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, programsFor(sex).map((p) => /* @__PURE__ */ React.createElement(OptionCard, { key: p.id, selected: value === p.id, onClick: () => onChange(p.id), title: p.name, desc: p.blurb, extra: p.rule, lead: p.emoji })));
   }
-  function PacePreview({ pv, profile, onSafe }) {
+  function PacePreview({ pv, profile, onSafe, live }) {
     const unit = profile.unit;
     if (pv.direction === "none") return /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug" }, "That's your current weight. Pick a different goal, or choose the Maintain program.");
     const lose = pv.direction === "lose";
     const tdee = bmrOf(profile) * profile.activity;
-    const intake = tdee + pv.dailyDelta;
     const floor = KCAL_FLOOR[profile.sex] || 1200;
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-3 rounded-[20px] bg-raised p-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] text-muted" }, "Weekly pace", /* @__PURE__ */ React.createElement(InfoTip, { text: "How much your weight changes each week. Losing up to 0.5% of your body weight a week protects muscle; more than 1% is too fast." })), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[22px] font-bold leading-tight tabular-nums" }, t1(wOut(Math.abs(pv.paceKgWk), unit)), " ", wUnit(unit)), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, t1(pv.pctWk), "% of your body weight a week")), /* @__PURE__ */ React.createElement(ZoneChip, { zone: pv.zone })), /* @__PURE__ */ React.createElement("p", { className: "text-[14px] leading-snug" }, "Eat ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(Math.abs(pv.dailyDelta)), " kcal"), " ", lose ? "below" : "above", " your daily burn, about ", thousands(Math.max(intake, floor)), " kcal a day on average."), pv.capped && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-danger" }, "That timeline needs more than ", pv.lim.amber, "% of your body weight a week, so your targets are capped at that limit. At the capped pace you'd get there around ", fullDate(pv.finishDate), "."), intake < floor && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug" }, "Your intake would drop below ", thousands(floor), " kcal, so it's held at that minimum."), pv.zone !== "green" && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onSafe }, "Use a sustainable timeline"), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "How it's worked out: weight change ÷ weeks gives the weekly pace. 1 kg of body fat holds about 7,700 kcal, so the daily gap is pace × 7,700 ÷ 7. Sustainable means up to ", pv.lim.green, "% of your body weight a week."));
+    const formulaIntake = Math.max(tdee + pv.dailyDelta, floor);
+    const adaptive = !!(live && live.useLearned && Math.abs(live.tdee - tdee) > 1);
+    const burn = adaptive ? live.tdee : tdee;
+    const raw = burn + pv.dailyDelta;
+    const intake = Math.max(raw, floor);
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-3 rounded-[20px] bg-raised p-4" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] text-muted" }, "Weekly pace", /* @__PURE__ */ React.createElement(InfoTip, { text: "How much your weight changes each week. Losing up to 0.5% of your body weight a week protects muscle; more than 1% is too fast." })), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[22px] font-bold leading-tight tabular-nums" }, t1(wOut(Math.abs(pv.paceKgWk), unit)), " ", wUnit(unit)), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, t1(pv.pctWk), "% of your body weight a week")), /* @__PURE__ */ React.createElement(ZoneChip, { zone: pv.zone })), /* @__PURE__ */ React.createElement("p", { className: "text-[14px] leading-snug" }, "Eat ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(Math.abs(pv.dailyDelta)), " kcal"), " ", lose ? "below" : "above", " your daily burn: about ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(intake), " kcal"), " a day on average", profile.program === "sculpt" ? " across glute and slim-waist days" : "", "."), adaptive ? /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "That uses your learned daily burn of ", thousands(live.tdee), " kcal, the same number as your Today screen. From the formula alone (", thousands(tdee), " kcal) it would be ", thousands(formulaIntake), " kcal a day.") : /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "That uses your formula daily burn of ", thousands(tdee), " kcal", live && live.trendKg > 0 ? `, at your trend weight of ${kgText(profile.weightKg, unit)}` : "", "."), pv.capped && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-danger" }, "That timeline needs more than ", pv.lim.amber, "% of your body weight a week, so your targets are capped at that limit. At the capped pace you'd get there around ", fullDate(pv.finishDate), "."), raw < floor && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug" }, "Your intake would drop below ", thousands(floor), " kcal, so it's held at that minimum."), pv.zone !== "green" && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onSafe }, "Use a sustainable timeline"), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "How it's worked out: weight change \xF7 weeks gives the weekly pace. 1 kg of body fat holds about 7,700 kcal, so the daily gap is pace \xD7 7,700 \xF7 7. Sustainable means up to ", pv.lim.green, "% of your body weight a week."));
   }
-  function GoalFields({ form, setForm, errors }) {
+  function GoalFields({ form, setForm, errors, live }) {
     const today = toKey();
     if (form.program === "maintain") return /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug" }, "Maintain keeps you eating about what you burn, so there's no goal weight to set. You can switch programs any time.");
-    const draft = draftProfile(form);
+    const draft0 = draftProfile(form);
+    const draft = live && live.weightKg > 0 && Math.abs(draft0.weightKg - (live.profileKg || 0)) < 0.1 ? { ...draft0, weightKg: live.weightKg } : draft0;
     const gk = goalKgOf(form);
     const valid = form.goalOn && gk >= 30 && gk <= 300 && draft.weightKg > 0;
     const pv = valid ? previewGoal(draft, gk, form.months, today) : null;
     const rules = PROGRAM_RULES[form.program] || PROGRAM_RULES.recomp;
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(Segmented, { label: "Goal setting", options: [{ value: true, label: "Set a goal weight" }, { value: false, label: "No goal weight" }], value: form.goalOn, onChange: (v) => setForm((f) => ({ ...f, goalOn: v })) }), form.goalOn ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "Goal weight", suffix: wUnit(form.unit), value: form.goalKg, onChange: (v) => setForm((f) => ({ ...f, goalKg: v })), error: errors.goal, placeholder: draft.weightKg > 0 ? t1(wOut(draft.weightKg * 0.95, form.unit)) : "" }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Timeframe"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, GOAL_MONTHS.map((m) => /* @__PURE__ */ React.createElement(Chip, { key: m, on: form.months === m, onClick: () => setForm((f) => ({ ...f, months: m })) }, m, " ", m === 1 ? "month" : "months")))), pv && /* @__PURE__ */ React.createElement(PacePreview, { pv, profile: draft, onSafe: () => setForm((f) => ({ ...f, months: safeMonths(draft, gk, today) })) }), pv && pv.direction === "lose" && form.program === "bulk" && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Your goal is below your current weight, so calories follow the goal, not the muscle-gain default. Pure Fat Loss or Recomposition may suit you better."), pv && pv.direction === "gain" && (form.program === "cut" || form.program === "recomp") && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Your goal is above your current weight, so calories follow the goal. Lean Muscle Gain may suit you better.")) : /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug" }, "Without a goal weight, the program default is used: ", rules.base === 0 ? "eating about what you burn" : `${thousands(Math.abs(rules.base))} kcal ${rules.base < 0 ? "below" : "above"} your daily burn`, form.program === "sculpt" ? " on average across the week" : "", "."));
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(Segmented, { label: "Goal setting", options: [{ value: true, label: "Set a goal weight" }, { value: false, label: "No goal weight" }], value: form.goalOn, onChange: (v) => setForm((f) => ({ ...f, goalOn: v })) }), form.goalOn ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "Goal weight", suffix: wUnit(form.unit), value: form.goalKg, onChange: (v) => setForm((f) => ({ ...f, goalKg: v })), error: errors.goal, placeholder: draft.weightKg > 0 ? t1(wOut(draft.weightKg * 0.95, form.unit)) : "" }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Timeframe"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, GOAL_MONTHS.map((m) => /* @__PURE__ */ React.createElement(Chip, { key: m, on: form.months === m, onClick: () => setForm((f) => ({ ...f, months: m })) }, m, " ", m === 1 ? "month" : "months")))), pv && /* @__PURE__ */ React.createElement(PacePreview, { pv, profile: draft, live, onSafe: () => setForm((f) => ({ ...f, months: safeMonths(draft, gk, today) })) }), pv && pv.direction === "lose" && form.program === "bulk" && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Your goal is below your current weight, so calories follow the goal, not the muscle-gain default. Pure Fat Loss or Recomposition may suit you better."), pv && pv.direction === "gain" && (form.program === "cut" || form.program === "recomp") && /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Your goal is above your current weight, so calories follow the goal. Lean Muscle Gain may suit you better.")) : /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug" }, "Without a goal weight, the program default is used: ", rules.base === 0 ? "eating about what you burn" : `${thousands(Math.abs(rules.base))} kcal ${rules.base < 0 ? "below" : "above"} your daily burn`, form.program === "sculpt" ? " on average across the week" : "", "."));
   }
   const deltaWords = (d) => d < -0.5 ? `${thousands(-d)} kcal below your burn` : d > 0.5 ? `${thousands(d)} kcal above your burn` : "Same as your burn";
   function sourceText(plan, unit) {
@@ -5430,13 +5978,14 @@ react-dom/cjs/react-dom-client.production.js:
     const draft = step === 4 ? profileFromForm(form, null, today) : null;
     return /* @__PURE__ */ React.createElement("div", { className: "mx-auto min-h-full max-w-md px-5" }, /* @__PURE__ */ React.createElement("div", { className: "sticky z-10 bg-bg pb-3 pt-3", style: { top: "env(safe-area-inset-top, 0px)" } }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, step > 0 ? /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": "Back", onClick: back, className: "press grid h-10 w-10 shrink-0 place-items-center rounded-full bg-surface" }, /* @__PURE__ */ React.createElement(Icon, { name: "ChevronLeft" })) : /* @__PURE__ */ React.createElement("span", { className: "grid h-10 w-10 shrink-0 place-items-center text-[26px]", "aria-hidden": "true" }, "🍑"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-1 gap-1.5", "aria-hidden": "true" }, steps.map((_, i) => /* @__PURE__ */ React.createElement("span", { key: i, className: `h-1.5 flex-1 rounded-full transition-colors ${i <= step ? "bg-accent" : "bg-raised"}` }))), /* @__PURE__ */ React.createElement("span", { className: "w-10 shrink-0 text-right text-[13px] font-semibold tabular-nums text-muted" }, step + 1, "/5"))), /* @__PURE__ */ React.createElement("div", { className: "pb-36" }, /* @__PURE__ */ React.createElement("h1", { className: "mt-4 font-display text-[28px] font-bold leading-[1.12] tracking-tight" }, steps[step].title), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[15px] leading-snug text-muted" }, steps[step].sub), /* @__PURE__ */ React.createElement("div", { className: "mt-6" }, step === 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(BodyFields, { form, setForm, errors }), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setRestoreOpen(true), className: "mt-6 w-full rounded-2xl py-3 text-[14px] font-semibold text-accentink" }, "Moving from another device? Restore a backup")), step === 1 && /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement(ActivityPicker, { value: form.activity, onChange: (v) => setForm((f) => ({ ...f, activity: v })) }), /* @__PURE__ */ React.createElement(TrainingFields, { form, setForm })), step === 2 && /* @__PURE__ */ React.createElement(ProgramPicker, { sex: form.sex, value: form.program, onChange: (v) => setForm((f) => ({ ...f, program: v })) }), step === 3 && /* @__PURE__ */ React.createElement(GoalFields, { form, setForm, errors }), step === 4 && draft && /* @__PURE__ */ React.createElement(PlanSummary, { profile: draft, plan: buildPlan(draft, today, []) }), step === 4 && /* @__PURE__ */ React.createElement("p", { className: "mt-3 rounded-2xl bg-raised p-4 text-[13px] leading-snug text-muted" }, /* @__PURE__ */ React.createElement("b", { className: "font-semibold text-ink" }, "Health note."), " ", HEALTH_NOTE))), /* @__PURE__ */ React.createElement("div", { className: "fixed inset-x-0 bottom-0 z-20 border-t border-line/60 bg-bg/95 px-5 pt-3 backdrop-blur", style: { paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 14px)" } }, /* @__PURE__ */ React.createElement("div", { className: "mx-auto max-w-md" }, /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", onClick: next }, step === 4 ? "Start tracking" : "Continue"))), /* @__PURE__ */ React.createElement(RestoreSheet, { open: restoreOpen, onClose: () => setRestoreOpen(false) }));
   }
-  function StatsList({ profile }) {
+  function StatsList({ profile, plan }) {
     const { ft, inch } = cmToFtIn(profile.heightCm);
     const act = ACTIVITY.find((a) => a.v === profile.activity);
     const exp = EXPERIENCE.find((x) => x.id === profile.experience);
     const eq = EQUIPMENT.find((x) => x.id === profile.equipment);
     const rows = [
       ["Weight", kgText(profile.weightKg, profile.unit)],
+      plan && plan.weighInCount > 0 && Math.abs(plan.weightKg - profile.weightKg) >= 0.05 ? ["Trend weight", kgText(plan.weightKg, profile.unit)] : null,
       ["Height", isImp(profile.unit) ? `${ft} ft ${inch} in` : `${r0(profile.heightCm)} cm`],
       ["Age", String(profile.age)],
       ["Sex", profile.sex === "male" ? "Male" : "Female"],
@@ -5460,18 +6009,18 @@ react-dom/cjs/react-dom-client.production.js:
       return /* @__PURE__ */ React.createElement(Panel, null, /* @__PURE__ */ React.createElement("p", { className: "font-semibold" }, "No goal weight yet"), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[14px] leading-snug text-muted" }, "You're on the program default of ", base === 0 ? "eating about what you burn" : `${thousands(Math.abs(base))} kcal ${base < 0 ? "below" : "above"} your daily burn`, ". A goal weight and timeframe give you your own daily target and a finish date."), /* @__PURE__ */ React.createElement(Btn, { size: "sm", className: "mt-3", onClick: onEdit }, "Set a goal weight"));
     }
     const total = g.startKg - g.goalKg;
-    const done = g.startKg - profile.weightKg;
+    const done = g.startKg - plan.weightKg;
     const progress = Math.abs(total) > 0.01 ? clamp(done / total, 0, 1) : 1;
     const recalibrate = () => {
-      const months = safeMonths(profile, g.goalKg, today);
-      saveProfile({ ...profile, goal: { kg: g.goalKg, months, startDate: today, startKg: profile.weightKg } });
+      const months = safeMonths({ ...profile, weightKg: plan.weightKg }, g.goalKg, today);
+      saveProfile({ ...profile, goal: { kg: g.goalKg, months, startDate: today, startKg: plan.weightKg } });
       toast(`Timeline set to ${months} ${months === 1 ? "month" : "months"}. Targets updated.`);
     };
     const lose = g.direction === "lose";
-    return /* @__PURE__ */ React.createElement(Panel, null, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Goal"), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[24px] font-bold leading-tight tabular-nums" }, kgText(g.goalKg, unit)), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] text-muted" }, g.status === "reached" ? "Reached" : g.status === "expired" ? `Target date was ${fullDate(g.targetDate)}` : `By ${fullDate(g.targetDate)}, ${g.months} ${g.months === 1 ? "month" : "months"} from ${shortDate(g.startDate)}`)), g.status === "reached" ? /* @__PURE__ */ React.createElement("span", { className: "rounded-full bg-success/15 px-2.5 py-1 text-[12px] font-bold text-success" }, "Reached") : /* @__PURE__ */ React.createElement(ZoneChip, { zone: g.status === "expired" ? "green" : g.zone })), /* @__PURE__ */ React.createElement("div", { className: "mt-3" }, /* @__PURE__ */ React.createElement(Meter, { value: progress, max: 1, color: "--accent", height: 8 }), /* @__PURE__ */ React.createElement("div", { className: "mt-1.5 flex justify-between text-[12px] tabular-nums text-muted" }, /* @__PURE__ */ React.createElement("span", null, "Start ", kgText(g.startKg, unit)), /* @__PURE__ */ React.createElement("span", null, "Now ", kgText(profile.weightKg, unit)))), g.status !== "reached" && /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2 text-[13px]" }, /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, "Weekly pace"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, t1(wOut(Math.abs(g.usedPaceKgWk), unit)), " ", wUnit(unit), " (", t1(g.usedPct), "%)")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, lose ? "Below your burn" : "Above your burn", ", daily"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, thousands(Math.abs(g.dailyDelta)), " kcal"))), g.capped && g.status === "active" && /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-danger" }, "Your timeline needs ", t1(g.pctWk), "% of your body weight a week, above the ", g.lim.amber, "% limit, so targets are capped. At the capped pace you'll arrive around ", fullDate(g.finishDate), "."), g.mismatch && /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-muted" }, "Your goal and program point in different directions. Calories follow the goal."), /* @__PURE__ */ React.createElement("div", { className: "mt-3 flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onEdit }, /* @__PURE__ */ React.createElement(Icon, { name: "Pencil", size: 15 }), "Edit goal"), g.status === "active" && g.zone !== "green" && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: recalibrate }, "Use a sustainable timeline")));
+    return /* @__PURE__ */ React.createElement(Panel, null, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Goal"), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[24px] font-bold leading-tight tabular-nums" }, kgText(g.goalKg, unit)), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] text-muted" }, g.status === "reached" ? "Reached" : g.status === "expired" ? `Target date was ${fullDate(g.targetDate)}` : `By ${fullDate(g.targetDate)}, ${g.months} ${g.months === 1 ? "month" : "months"} from ${shortDate(g.startDate)}`)), g.status === "reached" ? /* @__PURE__ */ React.createElement("span", { className: "rounded-full bg-success/15 px-2.5 py-1 text-[12px] font-bold text-success" }, "Reached") : /* @__PURE__ */ React.createElement(ZoneChip, { zone: g.status === "expired" ? "green" : g.zone })), /* @__PURE__ */ React.createElement("div", { className: "mt-3" }, /* @__PURE__ */ React.createElement(Meter, { value: progress, max: 1, color: "--accent", height: 8 }), /* @__PURE__ */ React.createElement("div", { className: "mt-1.5 flex justify-between text-[12px] tabular-nums text-muted" }, /* @__PURE__ */ React.createElement("span", null, "Start ", kgText(g.startKg, unit)), /* @__PURE__ */ React.createElement("span", null, "Now ", kgText(plan.weightKg, unit)))), g.status !== "reached" && /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2 text-[13px]" }, /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, "Weekly pace"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, t1(wOut(Math.abs(g.usedPaceKgWk), unit)), " ", wUnit(unit), " (", t1(g.usedPct), "%)")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, lose ? "Below your burn" : "Above your burn", ", daily"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, thousands(Math.abs(g.dailyDelta)), " kcal"))), g.capped && g.status === "active" && /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-danger" }, "Your timeline needs ", t1(g.pctWk), "% of your body weight a week, above the ", g.lim.amber, "% limit, so targets are capped. At the capped pace you'll arrive around ", fullDate(g.finishDate), "."), g.mismatch && /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-muted" }, "Your goal and program point in different directions. Calories follow the goal."), /* @__PURE__ */ React.createElement("div", { className: "mt-3 flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onEdit }, /* @__PURE__ */ React.createElement(Icon, { name: "Pencil", size: 15 }), "Edit goal"), g.status === "active" && g.zone !== "green" && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: recalibrate }, "Use a sustainable timeline")));
   }
   function GoalSheet({ open, onClose }) {
-    const { profile, saveProfile, toast, today } = useApp();
+    const { profile, plan, saveProfile, toast, today } = useApp();
     const [form, setForm] = useState(() => formFromProfile(profile));
     const [errors, setErrors] = useState({});
     useEffect(() => {
@@ -5487,21 +6036,42 @@ react-dom/cjs/react-dom-client.production.js:
       setErrors(e);
       if (Object.keys(e).length) return;
       const gk = goalKgOf(form);
-      const goal = form.goalOn && gk > 0 ? { kg: Math.round(gk * 100) / 100, months: form.months, startDate: today, startKg: profile.weightKg } : null;
+      const goal = form.goalOn && gk > 0 ? { kg: Math.round(gk * 100) / 100, months: form.months, startDate: today, startKg: plan.weightKg } : null;
       saveProfile({ ...profile, goal });
       toast(goal ? "Goal saved. Targets updated." : "Goal removed. Using the program default.");
       onClose();
     };
-    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Goal and timeline" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(GoalFields, { form: { ...form, program: profile.program }, setForm, errors }), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", onClick: save }, "Save goal")));
+    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Goal and timeline" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(GoalFields, { form: { ...form, program: profile.program }, setForm, errors, live: plan }), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", onClick: save }, "Save goal")));
+  }
+  const GUARDRAIL_TITLE = "Adaptive burn hit its guardrail";
+  const GUARDRAIL_TEXT = "Usually caused by unlogged meals, recipe water/oil gaps, or water-weight shifts like creatine or cycle changes rather than a slowed metabolism.";
+  function GuardrailNote({ plan, onOpen }) {
+    const l = plan.learned;
+    const why = l.clipped ? `outside the safe range of ${thousands(plan.tdeeFormula * 0.75)}\u2013${thousands(plan.tdeeFormula * 1.25)} kcal around your formula burn` : `below 1.15 \xD7 your resting burn (${thousands(plan.bmr * 1.15)} kcal)`;
+    return /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug", role: "note" }, /* @__PURE__ */ React.createElement("p", { className: "font-semibold" }, /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true" }, "\u2139\uFE0F "), GUARDRAIL_TITLE), /* @__PURE__ */ React.createElement("p", { className: "mt-1" }, GUARDRAIL_TEXT), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "Your logs and weigh-ins imply ", thousands(l.raw), " kcal a day, ", why, ". Sculpt keeps your learned burn inside safe limits and moves it at most 75 kcal a week."), onOpen && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", className: "mt-2", onClick: onOpen }, "Adaptive settings"));
   }
   function AdaptiveCard() {
-    const { profile, plan, saveProfile, toast } = useApp();
+    const { profile, plan, saveProfile, toast, today, confirm } = useApp();
     const l = plan.learned;
     const unit = profile.unit;
-    return /* @__PURE__ */ React.createElement(Panel, { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[15px] font-semibold" }, "Learning your real daily burn"), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, "Formulas can be 10% or more off for any one person. After two weeks of food logs and weigh-ins, the app compares what you ate with how your weight moved and corrects your daily burn.")), l.ready ? /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(l.learned), " kcal"), " learned, compared with ", thousands(plan.tdeeFormula), " from the formula."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "You averaged ", thousands(l.avgIntake), " kcal on ", l.days, " logged days while your weight moved ", l.slopeKgWk > 0 ? "+" : "−", t1(wOut(Math.abs(l.slopeKgWk), unit)), " ", wUnit(unit), " a week (", l.weighIns, " weigh-ins). ", r0(l.weight * 100), "% weight is given to your data", l.clipped ? "; the estimate was limited to 25% from the formula" : "", ".")) : /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, "Still learning: ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.days, " of 14"), " complete food days and ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.weighIns, " of 3"), " weigh-ins spread over two weeks."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "Log your weight in the morning check-in or the Hourglass tracker.")), /* @__PURE__ */ React.createElement(Toggle, { label: "Use my learned daily burn when ready", checked: profile.adaptive !== false, onChange: (v) => {
+    const on = profile.adaptive !== false;
+    const pauseOn = !!(l.pauseUntil && today >= l.pauseFrom && today <= l.pauseUntil);
+    const reset = async () => {
+      const ok = await confirm({ title: "Reset adaptive baseline?", message: "Your daily burn goes back to the formula today and learns again from today's food logs and weigh-ins. Your food and weight history stay.", confirmText: "Reset" });
+      if (!ok) return;
+      saveProfile({ ...profile, adaptiveStartDate: today, adaptivePause: null });
+      toast("Adaptive baseline reset. Learning starts again from today.");
+    };
+    const togglePause = (v) => {
+      saveProfile({ ...profile, adaptivePause: v ? { from: today, days: LEARN_PAUSE_DAYS } : null });
+      toast(v ? `Learning paused until ${fullDate(shiftKey(today, LEARN_PAUSE_DAYS - 1))}` : "Learning resumed");
+    };
+    const steady = !(l.slopeKgWk != null && Math.abs(wOut(l.slopeKgWk, unit)) >= 0.05);
+    const move = steady ? "held steady" : `moved ${l.slopeKgWk > 0 ? "+" : "\u2212"}${t1(wOut(Math.abs(l.slopeKgWk), unit))} ${wUnit(unit)} a week`;
+    return /* @__PURE__ */ React.createElement(Panel, { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[15px] font-semibold" }, "Learning your real daily burn"), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, "Formulas can be 10% or more off for any one person. Once you have 14 fully logged days (at least ", thousands(l.bar), " kcal each) and 4 weigh-ins over two weeks, the app compares what you ate with how your trend weight moved and corrects your daily burn, by at most 75 kcal a week.")), pauseOn ? /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, /* @__PURE__ */ React.createElement("b", null, "Paused until ", fullDate(l.pauseUntil), "."), " ", l.active ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Your daily burn holds at ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(l.learned), " kcal"), ".") : "Your daily burn stays on the formula."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "Food and weigh-ins from these days are left out, so creatine water, travel or illness can't pull your targets around.")) : l.ready ? /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(l.learned), " kcal"), " learned, compared with ", thousands(plan.tdeeFormula), " from the formula."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "You averaged ", thousands(l.avgIntake), " kcal on ", l.days, " fully logged days while your trend weight ", move, " (", l.weighIns, " weigh-ins). Your logs alone point to ", thousands(l.raw), " kcal; ", r0(l.weight * 100), "% weight is given to them", l.clipped ? ", limited to 25% from the formula" : "", ".", l.limited ? ` The change is limited to 75 kcal a week, so it is heading toward ${thousands(l.target)} kcal step by step.` : "")) : l.active ? /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, "Holding at ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(l.learned), " kcal"), " while new data comes in: ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.days, " of ", l.need.days), " full food days and ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.weighIns, " of ", l.need.weighIns), " weigh-ins in the last 4 weeks."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "Weigh in at least once a week and log every day to keep it learning.")) : /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-raised p-3 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", null, "Still learning: ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.days, " of ", l.need.days), " full food days (at least ", thousands(l.bar), " kcal) and ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, l.weighIns, " of ", l.need.weighIns), " weigh-ins spread over two weeks."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "Log your weight in the morning check-in, the weekly check-in or the Hourglass tracker.")), on && l.guardrail && !pauseOn && /* @__PURE__ */ React.createElement(GuardrailNote, { plan }), /* @__PURE__ */ React.createElement(Toggle, { label: "Use my learned daily burn when ready", checked: on, onChange: (v) => {
       saveProfile({ ...profile, adaptive: v });
       toast(v ? "Using your learned daily burn when ready" : "Using the formula daily burn");
-    } }));
+    } }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Toggle, { label: "Pause learning for 14 days", checked: pauseOn, onChange: togglePause }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, "For starting creatine, travel or illness. Your daily burn holds steady, and those days are left out of the learning.")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "w-full", onClick: reset }, /* @__PURE__ */ React.createElement(Icon, { name: "RotateCcw|RefreshCw", size: 16 }), "Reset adaptive baseline from today"), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, l.startDate ? `Learning from ${fullDate(l.startDate)}. ` : "", "Starts learning again from today without deleting any food or weight history.")));
   }
   function RestoreSheet({ open, onClose }) {
     const { toast, confirm, reloadAll } = useApp();
@@ -5629,7 +6199,7 @@ react-dom/cjs/react-dom-client.production.js:
     } }, /* @__PURE__ */ React.createElement(Icon, { name: "Upload", size: 18 }), "Save to Google Drive or share"), window.SCULPT_STANDALONE && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] text-muted" }, lastBackupText(toKey()), "."), window.SCULPT_STANDALONE && /* @__PURE__ */ React.createElement("p", { className: "flex items-start gap-2 text-[13px] leading-snug text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: offlineReady ? "CircleCheck|CheckCircle2|CheckCircle" : "Wifi", size: 16, className: offlineReady ? "mt-px shrink-0 text-success" : "mt-px shrink-0" }), /* @__PURE__ */ React.createElement("span", null, offlineReady ? "Works offline. Your foods, recipes, plan and logs are all saved on this phone." : "Open Sculpt once with internet to finish setting up offline use.")), showCode && /* @__PURE__ */ React.createElement("textarea", { readOnly: true, value: snapshot(), onFocus: (e) => e.target.select(), "aria-label": "Backup code", className: "h-28 w-full resize-none rounded-2xl bg-raised p-3 font-mono text-[11px] text-ink outline-none" }), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "w-full", onClick: () => setImportOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Upload", size: 18 }), "Restore a backup"), /* @__PURE__ */ React.createElement(Btn, { variant: "ghost", className: "w-full !text-danger", onClick: wipe }, /* @__PURE__ */ React.createElement(Icon, { name: "Trash2", size: 18 }), "Erase all data")), /* @__PURE__ */ React.createElement(RestoreSheet, { open: importOpen, onClose: () => setImportOpen(false) }));
   }
   function ProfileScreen() {
-    const { profile, plan, saveProfile, theme, setTheme, toast, today } = useApp();
+    const { profile, plan, saveProfile, saveMeasure, theme, setTheme, toast, today } = useApp();
     const [editing, setEditing] = useState(false);
     const [goalOpen, setGoalOpen] = useState(false);
     const [form, setForm] = useState(() => formFromProfile(profile));
@@ -5653,14 +6223,19 @@ react-dom/cjs/react-dom-client.production.js:
         toast("Choose a program", { tone: "warn" });
         return;
       }
-      saveProfile(profileFromForm(form, profile, today));
+      const np = profileFromForm(form, profile, today, plan.weightKg);
+      if (Math.abs(np.weightKg - profile.weightKg) >= 0.1) {
+        const prevM = store.get("measure:" + today) || {};
+        saveMeasure(today, { ...prevM, weightKg: Math.round(np.weightKg * 100) / 100 });
+      }
+      saveProfile(np);
       setEditing(false);
       toast("Profile saved. Targets updated.");
     };
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement(Panel, { className: "flex items-center gap-4" }, /* @__PURE__ */ React.createElement("span", { className: "grid h-14 w-14 shrink-0 place-items-center rounded-2xl bg-accent/15 text-[28px]", "aria-hidden": "true" }, prog.emoji), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "truncate font-display text-[18px] font-semibold" }, profile.name || "Your profile"), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, prog.name)), !editing && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: startEdit }, /* @__PURE__ */ React.createElement(Icon, { name: "Pencil", size: 16 }), "Edit")), editing ? /* @__PURE__ */ React.createElement(Panel, { className: "space-y-6" }, /* @__PURE__ */ React.createElement(BodyFields, { form, setForm, errors }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Activity level"), /* @__PURE__ */ React.createElement(ActivityPicker, { value: form.activity, onChange: (v) => setForm((f) => ({ ...f, activity: v })) })), /* @__PURE__ */ React.createElement(TrainingFields, { form, setForm }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Program"), /* @__PURE__ */ React.createElement(ProgramPicker, { sex: form.sex, value: form.program, onChange: (v) => setForm((f) => ({ ...f, program: v })) })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Goal"), /* @__PURE__ */ React.createElement(GoalFields, { form, setForm, errors })), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Btn, { variant: "soft", onClick: () => {
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-6" }, /* @__PURE__ */ React.createElement(Panel, { className: "flex items-center gap-4" }, /* @__PURE__ */ React.createElement("span", { className: "grid h-14 w-14 shrink-0 place-items-center rounded-2xl bg-accent/15 text-[28px]", "aria-hidden": "true" }, prog.emoji), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "truncate font-display text-[18px] font-semibold" }, profile.name || "Your profile"), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, prog.name)), !editing && /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: startEdit }, /* @__PURE__ */ React.createElement(Icon, { name: "Pencil", size: 16 }), "Edit")), editing ? /* @__PURE__ */ React.createElement(Panel, { className: "space-y-6" }, /* @__PURE__ */ React.createElement(BodyFields, { form, setForm, errors }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Activity level"), /* @__PURE__ */ React.createElement(ActivityPicker, { value: form.activity, onChange: (v) => setForm((f) => ({ ...f, activity: v })) })), /* @__PURE__ */ React.createElement(TrainingFields, { form, setForm }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Program"), /* @__PURE__ */ React.createElement(ProgramPicker, { sex: form.sex, value: form.program, onChange: (v) => setForm((f) => ({ ...f, program: v })) })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Goal"), /* @__PURE__ */ React.createElement(GoalFields, { form, setForm, errors, live: plan })), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Btn, { variant: "soft", onClick: () => {
       setEditing(false);
       setErrors({});
-    } }, "Cancel"), /* @__PURE__ */ React.createElement(Btn, { onClick: save }, "Save changes"))) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(GoalCard, { onEdit: () => setGoalOpen(true) }), /* @__PURE__ */ React.createElement(ProteinLevelPanel, null), /* @__PURE__ */ React.createElement(HealthPrivacyPanel, null), /* @__PURE__ */ React.createElement(Panel, { "aria-label": t("cl.title") }, /* @__PURE__ */ React.createElement("p", { className: "font-semibold" }, countryOf(profile.country).flag, " ", t("cl.title"), ": ", countryName(profile.country), " · ", (LANGS.find((l) => l.id === (profile.lang || "en")) || LANGS[0]).n), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, t("cl.sub", { cur: countryOf(profile.country).cur, c: countryName(profile.country) })), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "mt-3 w-full", onClick: () => window.dispatchEvent(new Event("sculpt-tour")) }, /* @__PURE__ */ React.createElement(Icon, { name: "Play", size: 16 }), t("cl.tour"))), /* @__PURE__ */ React.createElement(BmiCard, { kg: profile.weightKg, cm: profile.heightCm, unit: profile.unit }), /* @__PURE__ */ React.createElement(Panel, { className: "py-1.5" }, /* @__PURE__ */ React.createElement(StatsList, { profile })), /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "How your targets are set" }), /* @__PURE__ */ React.createElement(PlanSummary, { profile, plan, onLonger: () => setGoalOpen(true) })), /* @__PURE__ */ React.createElement(AdaptiveCard, null)), /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "Settings" }), /* @__PURE__ */ React.createElement(Panel, { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "Appearance"), /* @__PURE__ */ React.createElement(Segmented, { label: "Appearance", options: [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }], value: theme, onChange: setTheme })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "Units"), /* @__PURE__ */ React.createElement(
+    } }, "Cancel"), /* @__PURE__ */ React.createElement(Btn, { onClick: save }, "Save changes"))) : /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(GoalCard, { onEdit: () => setGoalOpen(true) }), /* @__PURE__ */ React.createElement(ProteinLevelPanel, null), /* @__PURE__ */ React.createElement(HealthPrivacyPanel, null), /* @__PURE__ */ React.createElement(Panel, { "aria-label": t("cl.title") }, /* @__PURE__ */ React.createElement("p", { className: "font-semibold" }, countryOf(profile.country).flag, " ", t("cl.title"), ": ", countryName(profile.country), " · ", (LANGS.find((l) => l.id === (profile.lang || "en")) || LANGS[0]).n), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, t("cl.sub", { cur: countryOf(profile.country).cur, c: countryName(profile.country) })), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "mt-3 w-full", onClick: () => window.dispatchEvent(new Event("sculpt-tour")) }, /* @__PURE__ */ React.createElement(Icon, { name: "Play", size: 16 }), t("cl.tour"))), /* @__PURE__ */ React.createElement(BmiCard, { kg: plan.weightKg, cm: profile.heightCm, unit: profile.unit }), /* @__PURE__ */ React.createElement(Panel, { className: "py-1.5" }, /* @__PURE__ */ React.createElement(StatsList, { profile, plan })), /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "How your targets are set" }), /* @__PURE__ */ React.createElement(PlanSummary, { profile, plan, onLonger: () => setGoalOpen(true) })), /* @__PURE__ */ React.createElement(AdaptiveCard, null)), /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "Settings" }), /* @__PURE__ */ React.createElement(Panel, { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "Appearance"), /* @__PURE__ */ React.createElement(Segmented, { label: "Appearance", options: [{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }], value: theme, onChange: setTheme })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "Units"), /* @__PURE__ */ React.createElement(
       Segmented,
       {
         label: "Units",
@@ -5788,12 +6363,13 @@ react-dom/cjs/react-dom-client.production.js:
     return /* @__PURE__ */ React.createElement(Panel, { className: "flex flex-col" }, /* @__PURE__ */ React.createElement("p", { className: "flex items-center gap-1.5 text-[13px] font-medium text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "Droplet", size: 15, className: "text-water" }), "Water"), /* @__PURE__ */ React.createElement("p", { className: "mt-1 font-display text-[22px] font-bold tabular-nums" }, liters(ml), /* @__PURE__ */ React.createElement("span", { className: "font-sans text-[14px] font-medium text-muted" }, " / ", liters(target), " L")), /* @__PURE__ */ React.createElement(Meter, { value: ml, max: target, color: "--water", height: 6, className: "mt-2" }), /* @__PURE__ */ React.createElement("div", { className: "mt-auto pt-3.5" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", className: "w-full", onClick: add, "aria-label": "Add 250 ml of water" }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 16 }), "250 ml")));
   }
   function TrainingTile() {
-    const { today, getDay, go } = useApp();
+    const { profile, today, getDay, go } = useApp();
     const day = getDay(today);
     const rest = day.checkin && day.checkin.focus === "rest";
     const glute = dayTypeOf(day, today) === "glute" && !rest;
-    const n = glute ? GLUTE_SLOTS.filter((s) => Object.keys(s.v).some((eq) => (day.lifts[s.v[eq].id] || []).length)).length : WAIST_TASKS.filter((x) => day.checks[x.id]).length;
-    return /* @__PURE__ */ React.createElement(Panel, { as: "button", type: "button", onClick: () => go("sculpt"), className: "press flex flex-col text-left" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 text-[13px] font-medium text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "Dumbbell", size: 15, className: "text-accentink" }), glute ? "Glute session" : "Slim-waist plan"), /* @__PURE__ */ React.createElement("span", { className: "mt-1 font-display text-[22px] font-bold tabular-nums" }, n, "/4", /* @__PURE__ */ React.createElement("span", { className: "ml-1 font-sans text-[14px] font-medium text-muted" }, glute ? "lifts logged" : "tasks done")), /* @__PURE__ */ React.createElement("span", { className: "mt-auto pt-3 text-[13px] font-semibold text-accentink" }, "Open the Sculpt hub"));
+    const gslots = gluteSlotsFor(profile, today);
+    const n = glute ? gslots.filter((s) => Object.keys(s.v).some((eq) => (day.lifts[s.v[eq].id] || []).length)).length : WAIST_TASKS.filter((x) => day.checks[x.id]).length;
+    return /* @__PURE__ */ React.createElement(Panel, { as: "button", type: "button", onClick: () => go("sculpt"), className: "press flex flex-col text-left" }, /* @__PURE__ */ React.createElement("span", { className: "flex items-center gap-1.5 text-[13px] font-medium text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "Dumbbell", size: 15, className: "text-accentink" }), glute ? "Glute session" : "Slim-waist plan"), /* @__PURE__ */ React.createElement("span", { className: "mt-1 font-display text-[22px] font-bold tabular-nums" }, n, "/", glute ? gslots.length : WAIST_TASKS.length, /* @__PURE__ */ React.createElement("span", { className: "ml-1 font-sans text-[14px] font-medium text-muted" }, glute ? "lifts logged" : "tasks done")), /* @__PURE__ */ React.createElement("span", { className: "mt-auto pt-3 text-[13px] font-semibold text-accentink" }, "Open the Sculpt hub"));
   }
   const balanceWord = (v) => v < -0.5 ? "below your burn" : v > 0.5 ? "above your burn" : "same as your burn";
   function GoalLine({ plan, unit, onSet }) {
@@ -5861,7 +6437,7 @@ react-dom/cjs/react-dom-client.production.js:
     const one = sculpt ? null : dayTargets(plan, toKey(), null, blankDay());
     const floored = sculpt ? cyc.glute.floored || cyc.waist.floored : one.floored;
     const fatFloored = sculpt ? cyc.glute.fatFloored || cyc.waist.fatFloored : one.fatFloored;
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-3" }, /* @__PURE__ */ React.createElement(StatBox, { label: "Resting burn", info: "Calories your body uses at complete rest, from the Mifflin-St Jeor equation. Scientists call it BMR.", value: thousands(plan.bmr), note: "At complete rest" }), /* @__PURE__ */ React.createElement(StatBox, { label: "Daily burn", info: "Calories your body uses in a full day: breathing, digesting, moving and your usual workouts. Scientists call it TDEE. It happens on its own; you don't need extra exercise to burn off your food.", value: thousands(plan.tdee), note: plan.useLearned ? `Learned from your logs (formula ${thousands(plan.tdeeFormula)})` : `Resting burn × ${profile.activity} for activity` })), /* @__PURE__ */ React.createElement("div", { className: "rounded-[20px] bg-raised p-4" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Your daily average"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 font-display text-[20px] font-bold" }, deltaWords(plan.dailyDelta)), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, sourceText(plan, unit))), sculpt ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(TargetCard, { title: "🍑 Glute Builder Day", role: "Training day. The extra food fuels your glute session.", t: cyc.glute, burn: plan.tdee }), /* @__PURE__ */ React.createElement(TargetCard, { title: "⏳ Slim-Waist Day", role: "Light day: walking and core work.", t: cyc.waist, burn: plan.tdee }), /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Shown for a week with 3 glute days. You eat 550 kcal more on glute days than on slim-waist days, and the week still adds up to your plan. Glute days are 45% carbs with 2 g protein per kg of body weight; slim-waist days are 30% carbs with 2.2 g."), cyc.glute.delta < -0.5 && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "Your goal pace puts even glute days below your burn. That still works for losing fat. If training feels hard, a longer timeline brings glute days up toward your burn.", onLonger && /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onLonger }, "Choose a longer timeline")))) : /* @__PURE__ */ React.createElement(TargetCard, { title: programOf(profile.program).name, role: "The same every day.", t: one, burn: plan.tdee }), /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Your usual workouts are already counted in your daily burn, so don't eat them back. Log anything extra, like a football match, on the Today screen and the app adds some food back for that day."), floored && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "Part of the plan would go below ", thousands(plan.floor), " kcal, so it's raised to that minimum to keep your intake safe."), plan.refKg < profile.weightKg - 0.5 && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Protein is based on ", plan.refWhy, " (", kgText(plan.refKg, unit), ") because your BMI is over 30. Basing it on total weight would overshoot what your muscle needs."), fatFloored && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Fat is held at a minimum of ", r0(plan.fatMin), " g a day (0.5 g per kg, at least 35 g) to support hormone health; carbs make up the difference."), /* @__PURE__ */ React.createElement("div", { className: "rounded-[20px] bg-raised p-4 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Water"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 font-display text-[20px] font-bold tabular-nums" }, liters(waterBaseMl(profile)), " L", /* @__PURE__ */ React.createElement("span", { className: "font-sans text-[13px] font-medium text-muted" }, " a day, ", liters(waterTargetMl(profile, true)), " L on training days")), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "35 ml per kg of body weight, plus about 500 ml per hour of training or extra activity.")), /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Resting burn uses the Mifflin-St Jeor equation. Protein and carbs give 4 kcal per gram, fat gives 9, and 1 kg of body fat holds about 7,700 kcal."));
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-3" }, /* @__PURE__ */ React.createElement(StatBox, { label: "Resting burn", info: "Calories your body uses at complete rest, from the Mifflin-St Jeor equation. Scientists call it BMR.", value: thousands(plan.bmr), note: plan.weighInCount > 0 ? `At complete rest, at your trend weight of ${kgText(plan.weightKg, unit)}` : "At complete rest" }), /* @__PURE__ */ React.createElement(StatBox, { label: "Daily burn", info: "Calories your body uses in a full day: breathing, digesting, moving and your usual workouts. Scientists call it TDEE. It happens on its own; you don't need extra exercise to burn off your food.", value: thousands(plan.tdee), note: plan.useLearned ? `Learned from your logs (formula ${thousands(plan.tdeeFormula)})` : `Resting burn × ${profile.activity} for activity` })), /* @__PURE__ */ React.createElement("div", { className: "rounded-[20px] bg-raised p-4" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Your daily average"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 font-display text-[20px] font-bold" }, deltaWords(plan.dailyDelta)), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, sourceText(plan, unit))), sculpt ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(TargetCard, { title: "🍑 Glute Builder Day", role: "Training day. The extra food fuels your glute session.", t: cyc.glute, burn: plan.tdee }), /* @__PURE__ */ React.createElement(TargetCard, { title: "⏳ Slim-Waist Day", role: "Light day: walking and core work.", t: cyc.waist, burn: plan.tdee }), /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Shown for a week with 3 glute days. You eat 550 kcal more on glute days than on slim-waist days, and the week still adds up to your plan. Protein is 2 g per kg on glute days and 2.2 g on slim-waist days; fat stays at a steady 25–28% of calories (never above 32%), and carbs fill the rest, so glute days carry the most carbs."), cyc.glute.delta < -0.5 && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "Your goal pace puts even glute days below your burn. That still works for losing fat. If training feels hard, a longer timeline brings glute days up toward your burn.", onLonger && /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: onLonger }, "Choose a longer timeline")))) : /* @__PURE__ */ React.createElement(TargetCard, { title: programOf(profile.program).name, role: "The same every day.", t: one, burn: plan.tdee }), /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Your usual workouts are already counted in your daily burn, so don't eat them back. Log anything extra, like a football match, on the Today screen and the app adds some food back for that day."), floored && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "Part of the plan would go below ", thousands(plan.floor), " kcal, so it's raised to that minimum to keep your intake safe."), plan.refKg < plan.weightKg - 0.5 && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Protein is based on ", plan.refWhy, " (", kgText(plan.refKg, unit), ") because your BMI is over 30. Basing it on total weight would overshoot what your muscle needs."), !sculpt && one && (one.proteinCapped || one.proteinTrimmed) && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Protein is set to ", r0(one.protein), " g so carbs stay workable on a tight calorie target: protein is capped at 35% of calories, and trimmed toward Budget level (down to 1.4 g per kg) before carbs fall below ", r0(Math.max(120, 0.3 * one.kcal / 4)), " g."), fatFloored && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised px-4 py-3 text-[13px] leading-snug" }, "Fat is held at a minimum of ", r0(plan.fatMin), profile.sex === "female" ? " g a day (0.7 g per kg, at least 45 g) to support hormone health; carbs make up the difference." : " g a day (0.5 g per kg, at least 35 g) to support hormone health; carbs make up the difference."), /* @__PURE__ */ React.createElement("div", { className: "rounded-[20px] bg-raised p-4 text-[13px] leading-snug" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Water"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 font-display text-[20px] font-bold tabular-nums" }, liters(waterBaseMl(profile)), " L", /* @__PURE__ */ React.createElement("span", { className: "font-sans text-[13px] font-medium text-muted" }, " a day, ", liters(waterTargetMl(profile, true)), " L on training days")), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-muted" }, "35 ml per kg of body weight, plus about 500 ml per hour of training or extra activity.")), /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Resting burn uses the Mifflin-St Jeor equation. Protein and carbs give 4 kcal per gram, fat gives 9, and 1 kg of body fat holds about 7,700 kcal."));
   }
   function ActivityHelper({ onPick }) {
     const [open, setOpen] = useState(false);
@@ -5881,13 +6457,15 @@ react-dom/cjs/react-dom-client.production.js:
     return /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, /* @__PURE__ */ React.createElement(ActivityHelper, { onPick: onChange }), ACTIVITY.map((a) => /* @__PURE__ */ React.createElement(OptionCard, { key: a.v, selected: value === a.v, onClick: () => onChange(a.v), title: a.label, desc: `${a.desc} (×${a.v})`, lead: /* @__PURE__ */ React.createElement(ActivityBars, { level: a.level }) })), /* @__PURE__ */ React.createElement("p", { className: "px-1 pt-1 text-[12px] leading-snug text-muted" }, "Count only what you do every week, like your gym sessions or daily skipping. Log extras, like a football match, on the day; the app adds food back then."));
   }
   function ActivityForm({ sex, kg, onAdd, submitLabel = "Add activity" }) {
+    const ctx = useApp();
+    const usualDefault = !!(ctx && ctx.profile && ctx.profile.activity >= 1.55);
     const order = sex === "male" ? ["football", "upper", "running", "skipping", "cycling", "dancing", "other"] : ["skipping", "dancing", "running", "football", "upper", "cycling", "other"];
     const defLevel = (id) => id === "football" ? "hard" : "moderate";
     const [type, setType] = useState(order[0]);
     const T = ACT_INDEX[type];
     const [amount, setAmount] = useState(String(T.def));
     const [level, setLevel] = useState(defLevel(order[0]));
-    const [usual, setUsual] = useState(false);
+    const [usual, setUsual] = useState(usualDefault);
     const pick = (id) => {
       setType(id);
       setAmount(String(ACT_INDEX[id].def));
@@ -5906,7 +6484,7 @@ react-dom/cjs/react-dom-client.production.js:
         inputMode: "numeric",
         hint: T.unit === "skips" ? "Count the jumps, not the minutes." : "Count time spent moving, not breaks."
       }
-    ), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "How hard was it?"), /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "Intensity", options: [{ value: "easy", label: "Easy" }, { value: "moderate", label: "Medium" }, { value: "hard", label: "Hard" }], value: level, onChange: setLevel })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "Counting", options: [{ value: false, label: "Extra today" }, { value: true, label: "Part of my usual week" }], value: usual, onChange: setUsual }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 text-[12px] leading-snug text-muted" }, usual ? "Already counted in your activity level, so your food stays the same. Your water target still goes up." : "Not part of your usual week, so half of it is added to today's food. Exercise estimates often run high, and the body makes up some of the difference by moving less later.")), valid && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-accent/10 p-3" }, /* @__PURE__ */ React.createElement("p", { className: "font-display text-[20px] font-bold tabular-nums" }, "About ", thousands(kcal), " kcal"), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, usual ? "burned above resting, already in your daily burn." : `burned above resting. Today's food goes up by ${thousands(kcal * ACT_SHARE)} kcal.`)), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] leading-snug text-muted" }, "Estimate: (MET − 1) × body weight × hours, with MET values from the Compendium of Physical Activities."), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !valid, onClick: () => onAdd({ id: uid(), type, amount: a.amount, level, usual }) }, submitLabel));
+    ), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "How hard was it?"), /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "Intensity", options: [{ value: "easy", label: "Easy" }, { value: "moderate", label: "Medium" }, { value: "hard", label: "Hard" }], value: level, onChange: setLevel })), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Toggle, { label: "Extra session beyond my usual routine", checked: !usual, onChange: (v) => setUsual(!v) }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 text-[12px] leading-snug text-muted" }, usual ? `Part of your usual weekly training: adds hydration only. Your activity level${usualDefault ? " (Moderate or higher)" : ""} already counts it, so your food stays the same.` : "Extra session beyond your usual routine: half of it is added to today's food. Exercise estimates often run high, and the body makes up some of the difference by moving less later.")), valid && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-accent/10 p-3" }, /* @__PURE__ */ React.createElement("p", { className: "font-display text-[20px] font-bold tabular-nums" }, "About ", thousands(kcal), " kcal"), /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, usual ? "burned above resting, already in your daily burn." : `burned above resting. Today's food goes up by ${thousands(kcal * ACT_SHARE)} kcal.`)), /* @__PURE__ */ React.createElement("p", { className: "text-[11px] leading-snug text-muted" }, "Estimate: (MET − 1) × body weight × hours, with MET values from the Compendium of Physical Activities."), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !valid, onClick: () => onAdd({ id: uid(), type, amount: a.amount, level, usual }) }, submitLabel));
   }
   function ActivityRow({ a, kg, onRemove }) {
     const T = ACT_INDEX[a.type] || ACT_INDEX.other;
@@ -5914,15 +6492,15 @@ react-dom/cjs/react-dom-client.production.js:
     return /* @__PURE__ */ React.createElement("li", { className: "flex items-center gap-2 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "text-[20px] leading-none", "aria-hidden": "true" }, T.e), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold leading-snug" }, a.type === "app" ? `${a.label || "Workout"}, from your app` : `${T.name}, ${thousands(a.amount)} ${T.unit === "skips" ? "skips" : "min"}, ${LEVEL_LABEL[a.level].toLowerCase()}`), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, a.type === "app" ? "" : "About ", thousands(kcal), " kcal", a.usual ? ", already in your burn" : `, +${thousands(kcal * ACT_SHARE)} kcal to eat`)), onRemove && /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": `Remove ${T.name}`, onClick: onRemove, className: "press grid h-10 w-10 shrink-0 place-items-center rounded-lg text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "X", size: 16 })));
   }
   function ActivitySheet({ open, onClose }) {
-    const { profile, today, updateDay, toast } = useApp();
+    const { profile, plan, today, updateDay, toast } = useApp();
     const add = (a) => {
       updateDay(today, (d) => ({ ...d, activities: [...d.activities || [], a] }));
       const T = ACT_INDEX[a.type];
-      const k = activityKcal(a, profile.weightKg);
+      const k = activityKcal(a, plan.weightKg);
       toast(a.usual ? `Added ${T.name}. It's already in your daily burn.` : `Added ${T.name}. Today's food goes up by ${thousands(k * ACT_SHARE)} kcal.`);
       onClose();
     };
-    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Add activity" }, open && /* @__PURE__ */ React.createElement(ActivityForm, { sex: profile.sex, kg: profile.weightKg, onAdd: add, submitLabel: "Add activity" }));
+    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Add activity" }, open && /* @__PURE__ */ React.createElement(ActivityForm, { sex: profile.sex, kg: plan.weightKg, onAdd: add, submitLabel: "Add activity" }));
   }
   function EnergyCard() {
     const { plan, profile, today, getDay, targetsOn, go } = useApp();
@@ -5952,10 +6530,10 @@ react-dom/cjs/react-dom-client.production.js:
         }
       }
     });
-    return /* @__PURE__ */ React.createElement(Panel, { "aria-label": "How today works" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("p", { className: "min-w-0 text-[15px] font-semibold" }, "How today works", /* @__PURE__ */ React.createElement(InfoTip, { text: "Your daily burn is the calories your body uses in a day: breathing, digesting, moving and your usual workouts. It happens on its own, so you don't need extra exercise to burn off your food." })), /* @__PURE__ */ React.createElement("span", { "aria-label": "Today's status", className: `shrink-0 rounded-full px-2.5 py-1 text-[12px] font-bold tabular-nums ${STATUS_CLS[status.tone]}` }, status.chip)), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[14px] leading-snug" }, "Eat ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(t2.kcal), " kcal"), " in total today", t2.dayType ? `, a ${DAY_TYPES[t2.dayType].name}` : "", t2.appTotal ? Math.abs(t2.actAdd) > 0.5 ? `, which is ${thousands(Math.abs(t2.actAdd))} kcal ${t2.actAdd > 0 ? "more" : "less"} than usual because of your app's whole-day total` : "" : t2.actAdd > 0.5 ? `, including ${thousands(t2.actAdd)} kcal back for today's extra activity` : "", "."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, status.text), /* @__PURE__ */ React.createElement(BurnBar, { eat: t2.kcal, burn }), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[12px] leading-snug text-muted" }, t2.appTotal ? `Your burn today comes from your app's whole-day total. ` : "", "Your usual workouts are already counted, so don't eat them back.", plan.useLearned ? " Your daily burn is learned from your own logs." : ""), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2 text-[13px]" }, /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, "This week's plan"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, Math.abs(planWeek) < 1 ? "Same as your burn" : `${thousands(Math.abs(planWeek))} kcal ${balanceWord(planWeek)}`), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, "about ", t1(wOut(Math.abs(planWeek) / KCAL_PER_KG, unit)), " ", wUnit(unit), " ", planWeek < 0 ? "of fat lost" : "gained")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, past ? `Logged days (${past})` : "Logged days"), past ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, thousands(Math.abs(actPast)), " kcal ", balanceWord(actPast)), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, "plan was ", thousands(Math.abs(planPast)), " ", balanceWord(planPast))) : /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "Nothing logged earlier this week yet"))), /* @__PURE__ */ React.createElement(GoalLine, { plan, unit, onSet: () => go("profile") }));
+    return /* @__PURE__ */ React.createElement(Panel, { "aria-label": "How today works" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("p", { className: "min-w-0 text-[15px] font-semibold" }, "How today works", /* @__PURE__ */ React.createElement(InfoTip, { text: "Your daily burn is the calories your body uses in a day: breathing, digesting, moving and your usual workouts. It happens on its own, so you don't need extra exercise to burn off your food." })), /* @__PURE__ */ React.createElement("span", { "aria-label": "Today's status", className: `shrink-0 rounded-full px-2.5 py-1 text-[12px] font-bold tabular-nums ${STATUS_CLS[status.tone]}` }, status.chip)), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[14px] leading-snug" }, "Eat ", /* @__PURE__ */ React.createElement("b", { className: "tabular-nums" }, thousands(t2.kcal), " kcal"), " in total today", t2.dayType ? `, a ${DAY_TYPES[t2.dayType].name}` : "", t2.appTotal ? Math.abs(t2.actAdd) > 0.5 ? `, which is ${thousands(Math.abs(t2.actAdd))} kcal ${t2.actAdd > 0 ? "more" : "less"} than usual because of your app's whole-day total` : "" : t2.actAdd > 0.5 ? `, including ${thousands(t2.actAdd)} kcal back for today's extra activity` : "", "."), /* @__PURE__ */ React.createElement("p", { className: "mt-1 text-[13px] leading-snug text-muted" }, status.text), plan.useLearned && plan.learned.guardrail && /* @__PURE__ */ React.createElement("div", { className: "mt-3" }, /* @__PURE__ */ React.createElement(GuardrailNote, { plan, onOpen: () => go("profile") })), /* @__PURE__ */ React.createElement(BurnBar, { eat: t2.kcal, burn }), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[12px] leading-snug text-muted" }, t2.appTotal ? `Your burn today comes from your app's whole-day total. ` : "", "Your usual workouts are already counted, so don't eat them back.", plan.useLearned ? " Your daily burn is learned from your own logs." : ""), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2 text-[13px]" }, /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, "This week's plan"), /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, Math.abs(planWeek) < 1 ? "Same as your burn" : `${thousands(Math.abs(planWeek))} kcal ${balanceWord(planWeek)}`), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, "about ", t1(wOut(Math.abs(planWeek) / KCAL_PER_KG, unit)), " ", wUnit(unit), " ", planWeek < 0 ? "of fat lost" : "gained")), /* @__PURE__ */ React.createElement("div", { className: "rounded-xl bg-raised px-3 py-2" }, /* @__PURE__ */ React.createElement("p", { className: "text-muted" }, past ? `Logged days (${past})` : "Logged days"), past ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("p", { className: "font-semibold tabular-nums" }, thousands(Math.abs(actPast)), " kcal ", balanceWord(actPast)), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] tabular-nums text-muted" }, "plan was ", thousands(Math.abs(planPast)), " ", balanceWord(planPast))) : /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "Nothing logged earlier this week yet"))), /* @__PURE__ */ React.createElement(GoalLine, { plan, unit, onSet: () => go("profile") }));
   }
   function CheckinSheet({ open, onClose }) {
-    const { today, getDay, updateDay, profile, saveProfile, saveMeasure, toast } = useApp();
+    const { today, getDay, updateDay, profile, plan, saveProfile, saveMeasure, toast } = useApp();
     const unit = profile.unit;
     const [step, setStep] = useState(0);
     const [st, setSt] = useState({ energy: null, breakfast: null, focus: null, water: 0, weight: "", acts: [] });
@@ -6012,7 +6590,7 @@ react-dom/cjs/react-dom-client.production.js:
       },
       /* @__PURE__ */ React.createElement("span", { className: "text-[28px]", "aria-hidden": "true" }, x.e),
       /* @__PURE__ */ React.createElement("span", { className: "text-[15px] font-semibold" }, x.label)
-    ))), step === 1 && /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, breakfasts.map(({ m, t: t2 }) => /* @__PURE__ */ React.createElement(OptionCard, { key: m.id, selected: st.breakfast === m.id, onClick: () => set({ breakfast: m.id }), title: m.n, desc: `${thousands(t2.kcal)} kcal, ${r0(t2.p)} g protein`, lead: m.e })), /* @__PURE__ */ React.createElement(OptionCard, { selected: st.breakfast === "", onClick: () => set({ breakfast: "" }), title: "I'll log it later", desc: "Skip breakfast for now", lead: "⏭️" })), step === 2 && /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, focusFor(profile.sex).map((x) => /* @__PURE__ */ React.createElement(OptionCard, { key: x.id, selected: st.focus === x.id, onClick: () => set({ focus: x.id }), title: x.label, lead: x.e, desc: FOCUS_DESC[x.id] })), st.energy === "low" && (st.focus === "glute" || st.focus === "train") && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-carbs/20 p-3 text-[13px] leading-snug" }, "Low energy and a heavy session don't mix well. Going lighter today and training tomorrow keeps your week on plan.", /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => set({ focus: profile.sex === "female" ? "waist" : "active" }) }, profile.sex === "female" ? "Switch to slim-waist" : "Switch to light activity")))), step === 3 && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] leading-snug text-muted" }, profile.sex === "male" ? "Playing football or doing an upper-body session today?" : "Skipping rope, dancing or doing extra cardio today?", " Add it so your food and water account for it. You can also add it later from the Today screen."), st.acts.length > 0 && /* @__PURE__ */ React.createElement("ul", { className: "divide-y divide-line/50 rounded-[20px] bg-raised px-4" }, st.acts.map((a) => /* @__PURE__ */ React.createElement(ActivityRow, { key: a.id, a, kg: profile.weightKg, onRemove: () => set({ acts: st.acts.filter((x) => x.id !== a.id) }) }))), /* @__PURE__ */ React.createElement(ActivityForm, { key: st.acts.length, sex: profile.sex, kg: profile.weightKg, submitLabel: "Add to today", onAdd: (a) => set({ acts: [...st.acts, a] }) })), step === 4 && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Water so far today"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => set({ water: st.water + 250 }), className: "press h-12 rounded-2xl bg-water px-4 text-[15px] font-bold text-[#102026]" }, "+250 ml"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => set({ water: st.water + 500 }), className: "press h-12 rounded-2xl bg-water px-4 text-[15px] font-bold text-[#102026]" }, "+500 ml"), /* @__PURE__ */ React.createElement("span", { className: "ml-auto font-display text-[20px] font-bold tabular-nums" }, st.water, " ml"))), /* @__PURE__ */ React.createElement(
+    ))), step === 1 && /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, breakfasts.map(({ m, t: t2 }) => /* @__PURE__ */ React.createElement(OptionCard, { key: m.id, selected: st.breakfast === m.id, onClick: () => set({ breakfast: m.id }), title: m.n, desc: `${thousands(t2.kcal)} kcal, ${r0(t2.p)} g protein`, lead: m.e })), /* @__PURE__ */ React.createElement(OptionCard, { selected: st.breakfast === "", onClick: () => set({ breakfast: "" }), title: "I'll log it later", desc: "Skip breakfast for now", lead: "⏭️" })), step === 2 && /* @__PURE__ */ React.createElement("div", { className: "space-y-2" }, focusFor(profile.sex).map((x) => /* @__PURE__ */ React.createElement(OptionCard, { key: x.id, selected: st.focus === x.id, onClick: () => set({ focus: x.id }), title: x.label, lead: x.e, desc: FOCUS_DESC[x.id] })), st.energy === "low" && (st.focus === "glute" || st.focus === "train") && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-carbs/20 p-3 text-[13px] leading-snug" }, "Low energy and a heavy session don't mix well. Going lighter today and training tomorrow keeps your week on plan.", /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => set({ focus: profile.sex === "female" ? "waist" : "active" }) }, profile.sex === "female" ? "Switch to slim-waist" : "Switch to light activity")))), step === 3 && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] leading-snug text-muted" }, profile.sex === "male" ? "Playing football or doing an upper-body session today?" : "Skipping rope, dancing or doing extra cardio today?", " Add it so your food and water account for it. You can also add it later from the Today screen."), st.acts.length > 0 && /* @__PURE__ */ React.createElement("ul", { className: "divide-y divide-line/50 rounded-[20px] bg-raised px-4" }, st.acts.map((a) => /* @__PURE__ */ React.createElement(ActivityRow, { key: a.id, a, kg: plan.weightKg, onRemove: () => set({ acts: st.acts.filter((x) => x.id !== a.id) }) }))), /* @__PURE__ */ React.createElement(ActivityForm, { key: st.acts.length, sex: profile.sex, kg: plan.weightKg, submitLabel: "Add to today", onAdd: (a) => set({ acts: [...st.acts, a] }) })), step === 4 && /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Water so far today"), /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-2" }, /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => set({ water: st.water + 250 }), className: "press h-12 rounded-2xl bg-water px-4 text-[15px] font-bold text-[#102026]" }, "+250 ml"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => set({ water: st.water + 500 }), className: "press h-12 rounded-2xl bg-water px-4 text-[15px] font-bold text-[#102026]" }, "+500 ml"), /* @__PURE__ */ React.createElement("span", { className: "ml-auto font-display text-[20px] font-bold tabular-nums" }, st.water, " ml"))), /* @__PURE__ */ React.createElement(
       Field,
       {
         label: "Morning weight (optional)",
@@ -6026,17 +6604,18 @@ react-dom/cjs/react-dom-client.production.js:
   }
   const STATUS_CLS = { good: "bg-success/15 text-success", over: "bg-danger/15 text-danger", under: "bg-carbs/25 text-ink", left: "bg-raised text-muted" };
   function AppCaloriesSheet({ open, onClose }) {
-    const { plan, today, updateDay, toast } = useApp();
+    const { plan, profile, today, updateDay, toast } = useApp();
+    const usualDefault = !!(profile && profile.activity >= 1.55);
     const [mode, setMode] = useState("workout");
     const [kcal, setKcal] = useState("");
     const [label, setLabel] = useState("");
-    const [usual, setUsual] = useState(false);
+    const [usual, setUsual] = useState(usualDefault);
     useEffect(() => {
       if (open) {
         setMode("workout");
         setKcal("");
         setLabel("");
-        setUsual(false);
+        setUsual(usualDefault);
       }
     }, [open]);
     const v = num(kcal);
@@ -6057,16 +6636,16 @@ react-dom/cjs/react-dom-client.production.js:
       }
       onClose();
     };
-    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Calories from another app" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "What does your app show?"), /* @__PURE__ */ React.createElement(Segmented, { label: "What does your app show?", options: [{ value: "workout", label: "One workout" }, { value: "day", label: "Whole day total" }], value: mode, onChange: setMode }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 text-[12px] leading-snug text-muted" }, mode === "workout" ? "The calories for a single session, like a skipping or running workout." : "The total for the whole day, as shown in apps like Google Fit or Samsung Health. It includes the calories you burn at rest, so enter it in the evening, when the day is nearly over.")), /* @__PURE__ */ React.createElement(Field, { label: "Calories burned", suffix: "kcal", value: kcal, onChange: setKcal, inputMode: "numeric", placeholder: mode === "workout" ? "e.g. 320" : "e.g. 2,700" }), mode === "workout" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "What was it? (optional)", value: label, onChange: setLabel, inputMode: "text", placeholder: "e.g. Skipping", maxLength: 30 }), /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "Counting", options: [{ value: false, label: "Extra today" }, { value: true, label: "Part of my usual week" }], value: usual, onChange: setUsual })), looksTotal && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, `That's a lot for one session. If it's your app's total for the whole day, choose "Whole day total" instead, or your resting burn will be counted twice.`), belowRest && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "That's less than your resting burn of ", thousands(plan.bmr), ` kcal, so it's probably only part of the day or only exercise calories. Choose "One workout", or enter the total later in the evening.`), valid && !looksTotal && !belowRest && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-accent/10 p-3 text-[13px] leading-snug" }, mode === "workout" ? usual ? "Already counted in your activity level, so your food stays the same." : `Today's food goes up by ${thousands(v * ACT_SHARE)} kcal, half of what your app shows, because app estimates often run high.` : `Your plan assumes you burn about ${thousands(plan.tdee)} kcal today and your app says ${thousands(v)}. Today's food ${dayAdd >= 0 ? "goes up" : "goes down"} by ${thousands(Math.abs(dayAdd))} kcal, half the difference${capped ? " (capped)" : ""}, because app estimates often run high. Activities you logged today stop adding food, so nothing is counted twice.`), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !valid, onClick: save }, "Save")));
+    return /* @__PURE__ */ React.createElement(Sheet, { open, onClose, title: "Calories from another app" }, /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "What does your app show?"), /* @__PURE__ */ React.createElement(Segmented, { label: "What does your app show?", options: [{ value: "workout", label: "One workout" }, { value: "day", label: "Whole day total" }], value: mode, onChange: setMode }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 text-[12px] leading-snug text-muted" }, mode === "workout" ? "The calories for a single session, like a skipping or running workout." : "The total for the whole day, as shown in apps like Google Fit or Samsung Health. It includes the calories you burn at rest, so enter it in the evening, when the day is nearly over.")), /* @__PURE__ */ React.createElement(Field, { label: "Calories burned", suffix: "kcal", value: kcal, onChange: setKcal, inputMode: "numeric", placeholder: mode === "workout" ? "e.g. 320" : "e.g. 2,700" }), mode === "workout" && /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement(Field, { label: "What was it? (optional)", value: label, onChange: setLabel, inputMode: "text", placeholder: "e.g. Skipping", maxLength: 30 }), /* @__PURE__ */ React.createElement(Toggle, { label: "Extra session beyond my usual routine", checked: !usual, onChange: (v) => setUsual(!v) })), looksTotal && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, `That's a lot for one session. If it's your app's total for the whole day, choose "Whole day total" instead, or your resting burn will be counted twice.`), belowRest && /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-carbs/20 px-4 py-3 text-[13px] leading-snug" }, "That's less than your resting burn of ", thousands(plan.bmr), ` kcal, so it's probably only part of the day or only exercise calories. Choose "One workout", or enter the total later in the evening.`), valid && !looksTotal && !belowRest && /* @__PURE__ */ React.createElement("div", { className: "rounded-2xl bg-accent/10 p-3 text-[13px] leading-snug" }, mode === "workout" ? usual ? "Already counted in your activity level, so your food stays the same." : `Today's food goes up by ${thousands(v * ACT_SHARE)} kcal, half of what your app shows, because app estimates often run high.` : `Your plan assumes you burn about ${thousands(plan.tdee)} kcal today and your app says ${thousands(v)}. Today's food ${dayAdd >= 0 ? "goes up" : "goes down"} by ${thousands(Math.abs(dayAdd))} kcal, half the difference${capped ? " (capped)" : ""}, because app estimates often run high. Activities you logged today stop adding food, so nothing is counted twice.`), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !valid, onClick: save }, "Save")));
   }
   function ActivityPanel() {
-    const { profile, today, getDay, updateDay } = useApp();
+    const { profile, plan, today, getDay, updateDay } = useApp();
     const [open, setOpen] = useState(false);
     const [appOpen, setAppOpen] = useState(false);
     const day = getDay(today);
     const acts = day.activities || [];
     const appTotal = day.appTotal && day.appTotal.kcal > 0 ? day.appTotal : null;
-    return /* @__PURE__ */ React.createElement(Panel, null, /* @__PURE__ */ React.createElement("p", { className: "text-[15px] font-semibold" }, "Activity today"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 text-[13px] leading-snug text-muted" }, acts.length || appTotal ? "Extra activity adds some food back to today." : profile.sex === "male" ? "Played football or did an extra workout? Add it, or enter what your fitness app shows." : "Skipped rope, danced or did extra cardio? Add it, or enter what your fitness app shows."), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => setOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 16 }), "Add activity"), /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => setAppOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Smartphone", size: 16 }), "From my app")), (acts.length > 0 || appTotal) && /* @__PURE__ */ React.createElement("ul", { className: "mt-2 divide-y divide-line/50" }, appTotal && /* @__PURE__ */ React.createElement("li", { className: "flex items-center gap-2 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "text-[20px] leading-none", "aria-hidden": "true" }, "📱"), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold leading-snug" }, "Whole-day total from your app"), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug tabular-nums text-muted" }, thousands(appTotal.kcal), " kcal burned today. For food, this replaces the activity estimates below.")), /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": "Remove the whole-day total", onClick: () => updateDay(today, (d) => ({ ...d, appTotal: null })), className: "press grid h-10 w-10 shrink-0 place-items-center rounded-lg text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "X", size: 16 }))), acts.map((a) => /* @__PURE__ */ React.createElement(ActivityRow, { key: a.id, a, kg: profile.weightKg, onRemove: () => updateDay(today, (d) => ({ ...d, activities: (d.activities || []).filter((x) => x.id !== a.id) })) }))), /* @__PURE__ */ React.createElement(ActivitySheet, { open, onClose: () => setOpen(false) }), /* @__PURE__ */ React.createElement(AppCaloriesSheet, { open: appOpen, onClose: () => setAppOpen(false) }));
+    return /* @__PURE__ */ React.createElement(Panel, null, /* @__PURE__ */ React.createElement("p", { className: "text-[15px] font-semibold" }, "Activity today"), /* @__PURE__ */ React.createElement("p", { className: "mt-0.5 text-[13px] leading-snug text-muted" }, acts.length || appTotal ? "Extra activity adds some food back to today." : profile.sex === "male" ? "Played football or did an extra workout? Add it, or enter what your fitness app shows." : "Skipped rope, danced or did extra cardio? Add it, or enter what your fitness app shows."), /* @__PURE__ */ React.createElement("div", { className: "mt-3 grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => setOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 16 }), "Add activity"), /* @__PURE__ */ React.createElement(Btn, { size: "sm", variant: "soft", onClick: () => setAppOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Smartphone", size: 16 }), "From my app")), (acts.length > 0 || appTotal) && /* @__PURE__ */ React.createElement("ul", { className: "mt-2 divide-y divide-line/50" }, appTotal && /* @__PURE__ */ React.createElement("li", { className: "flex items-center gap-2 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "text-[20px] leading-none", "aria-hidden": "true" }, "📱"), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold leading-snug" }, "Whole-day total from your app"), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug tabular-nums text-muted" }, thousands(appTotal.kcal), " kcal burned today. For food, this replaces the activity estimates below.")), /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": "Remove the whole-day total", onClick: () => updateDay(today, (d) => ({ ...d, appTotal: null })), className: "press grid h-10 w-10 shrink-0 place-items-center rounded-lg text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "X", size: 16 }))), acts.map((a) => /* @__PURE__ */ React.createElement(ActivityRow, { key: a.id, a, kg: plan.weightKg, onRemove: () => updateDay(today, (d) => ({ ...d, activities: (d.activities || []).filter((x) => x.id !== a.id) })) }))), /* @__PURE__ */ React.createElement(ActivitySheet, { open, onClose: () => setOpen(false) }), /* @__PURE__ */ React.createElement(AppCaloriesSheet, { open: appOpen, onClose: () => setAppOpen(false) }));
   }
   function DateStrip({ value, onChange, today }) {
     const days = useMemo(() => Array.from({ length: 21 }, (_, i) => shiftKey(today, i - 20)), [today]);
@@ -6336,14 +6915,17 @@ react-dom/cjs/react-dom-client.production.js:
   }
   function RecipeView({ draft, setDraft, onAddIngredient, onSave, onSaveNew }) {
     const { profile } = useApp();
-    const unit = profile && profile.units;
+    const unit = profile && profile.unit;
     const [scaleFor, setScaleFor] = useState(null);
     const [pots, setPots] = useState(getPots);
     const [adding, setAdding] = useState(false);
     const [potName, setPotName] = useState("");
     const [potG, setPotG] = useState("");
     const set = (patch) => setDraft((d) => ({ ...d, ...patch }));
-    const T = recipeTotals(draft.items);
+    const suggested = suggestCookStyle(draft.items);
+    const style = styleOf(draft.cookStyle) || suggested;
+    const styleInfo = COOK_STYLES.find((x) => x.id === style) || COOK_STYLES[1];
+    const T = recipeTotals(draft.items, style);
     const byPlate = draft.mode === "plates";
     const plates = Math.round(num(draft.servings) || 0);
     const pot = pots.find((x) => x.id === draft.potId) || null;
@@ -6358,7 +6940,7 @@ react-dom/cjs/react-dom-client.production.js:
       if (!(g > 0 && g < 2e4)) return;
       const pt = savePot(potName, g);
       setPots(getPots());
-      set({ potId: pt.id });
+      set({ potId: pt.id, weighOpen: true });
       setAdding(false);
       setPotName("");
       setPotG("");
@@ -6369,24 +6951,16 @@ react-dom/cjs/react-dom-client.production.js:
       if (draft.potId === id) set({ potId: null });
     };
     const hasWater = draft.items.some((it) => it.ref && it.ref.id === "pot-water");
-    const put0 = T.inPot + T.water;
-    return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(Field, { label: "Recipe name", value: draft.name, onChange: (v) => set({ name: v }), inputMode: "text", placeholder: "e.g. My fried cabbage, Sunday ndolé", maxLength: 50 }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "What went into the pot"), draft.items.length ? /* @__PURE__ */ React.createElement("ul", { className: "divide-y divide-line/50 rounded-[20px] bg-raised px-4" }, draft.items.map((it) => /* @__PURE__ */ React.createElement("li", { key: it.id, className: "flex items-center gap-2 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "min-w-0 flex-1 text-[14px] font-semibold leading-snug" }, it.name), /* @__PURE__ */ React.createElement("span", { className: "shrink-0 text-[13px] tabular-nums text-muted" }, thousands(it.kcal), " kcal"), /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": `Remove ${it.name}`, onClick: () => set({ items: draft.items.filter((x) => x.id !== it.id) }), className: "press grid h-9 w-9 shrink-0 place-items-center rounded-lg text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "X", size: 16 }))))) : /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug text-muted" }, "Add everything you put in the pot, the way it went in: raw meat and fish, dry rice or beans, tomatoes and onions by the piece, oil by the spoon or by the bottle, and the water you pour in. Any meal works."), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "mt-2 w-full", onClick: onAddIngredient }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 18 }), "Add ingredient"), draft.items.length > 0 && /* @__PURE__ */ React.createElement("p", { className: "mt-2 px-1 text-[13px] leading-snug text-muted" }, "The whole pot: ", thousands(T.tot.kcal), " kcal and ", r0(T.tot.p), " g of protein.")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "How much did it make?"), /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "How much it made", options: [{ value: "weighed", label: "I weighed it" }, { value: "plates", label: "I counted plates" }], value: byPlate ? "plates" : "weighed", onChange: (v) => set({ mode: v }) })), byPlate ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Field, { label: "How many plates did it make?", value: draft.servings, onChange: (v) => set({ servings: v }), inputMode: "numeric", placeholder: "e.g. 4" }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, "No scale needed. Count plates of the size you usually serve, and you’ll log it by the plate or half plate.")) : /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement(Chip, { on: !pot, onClick: () => set({ potId: null }) }, "Food only"), pots.map((pt) => /* @__PURE__ */ React.createElement(Chip, { key: pt.id, on: draft.potId === pt.id, onClick: () => set({ potId: pt.id }) }, pt.name, " ", /* @__PURE__ */ React.createElement("span", { className: "font-medium opacity-60" }, thousands(pt.g), " g"))), /* @__PURE__ */ React.createElement(Chip, { on: adding, onClick: () => setAdding((a) => !a) }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 14 }), "Add a pot")), adding && /* @__PURE__ */ React.createElement("div", { className: "space-y-2 rounded-[20px] bg-raised p-3" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Weigh the empty pot once. Next time, weigh it full and Sculpt takes the pot off for you."), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Field, { label: "Pot name", value: potName, onChange: setPotName, inputMode: "text", placeholder: "Black pot", maxLength: 30 }), /* @__PURE__ */ React.createElement(Field, { label: "Empty pot", suffix: "g", value: potG, onChange: setPotG, placeholder: "900" })), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setScaleFor(scaleFor === "pot" ? null : "pot"), className: "px-1 text-[12px] font-semibold text-accentink" }, "No kitchen scale? Use a bathroom scale"), scaleFor === "pot" && /* @__PURE__ */ React.createElement(BathroomScale, { unit, pot: false, onUse: (g) => {
+    const weighOpen = !!draft.weighOpen || !!pot || food > 0;
+    const lossPct = style === "stew" ? "25%" : style === "soup" ? "15%" : "10%";
+    const estimateText = style === "grain" ? `Sculpt counts the rice, pasta or beans at their cooked weight and leaves out water that boils off or is drained: about ${thousands(T.cooked)} g of food.${hasWater ? "" : " Water is optional for rice and grain dishes."}` : `Everything you added${hasWater ? `, ${thousands(T.water)} g of water included,` : ""} comes to ${thousands(T.put + T.extra)} g. About ${lossPct} of the ${style === "pan" ? "moisture" : "water"} cooks off, leaving about ${thousands(T.cooked)} g of food.${style !== "pan" && !hasWater ? " Did you pour in water? Add it as an ingredient, \u201CWater added to the pot\u201D." : ""}`;
+    return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement(Field, { label: "Recipe name", value: draft.name, onChange: (v) => set({ name: v }), inputMode: "text", placeholder: "e.g. My fried cabbage, Sunday ndol\xE9", maxLength: 50 }), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "What went into the pot"), draft.items.length ? /* @__PURE__ */ React.createElement("ul", { className: "divide-y divide-line/50 rounded-[20px] bg-raised px-4" }, draft.items.map((it) => /* @__PURE__ */ React.createElement("li", { key: it.id, className: "flex items-center gap-2 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "min-w-0 flex-1 text-[14px] font-semibold leading-snug" }, it.name), /* @__PURE__ */ React.createElement("span", { className: "shrink-0 text-[13px] tabular-nums text-muted" }, thousands(it.kcal), " kcal"), /* @__PURE__ */ React.createElement("button", { type: "button", "aria-label": `Remove ${it.name}`, onClick: () => set({ items: draft.items.filter((x) => x.id !== it.id) }), className: "press grid h-9 w-9 shrink-0 place-items-center rounded-lg text-muted" }, /* @__PURE__ */ React.createElement(Icon, { name: "X", size: 16 }))))) : /* @__PURE__ */ React.createElement("p", { className: "rounded-2xl bg-raised p-4 text-[14px] leading-snug text-muted" }, "Add everything you put in the pot, the way it went in: raw meat and fish, dry rice or beans, tomatoes and onions by the piece, oil by the spoon or by the bottle, and the water you pour in. Any meal works."), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "mt-2 w-full", onClick: onAddIngredient }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 18 }), "Add ingredient"), draft.items.length > 0 && /* @__PURE__ */ React.createElement("p", { className: "mt-2 px-1 text-[13px] leading-snug text-muted" }, "The whole pot: ", thousands(T.tot.kcal), " kcal and ", r0(T.tot.p), " g of protein.")), /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-1.5 text-[13px] font-medium text-muted" }, "How much did it make?"), /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "How much it made", options: [{ value: "weighed", label: "By weight" }, { value: "plates", label: "I counted plates" }], value: byPlate ? "plates" : "weighed", onChange: (v) => set({ mode: v }) })), byPlate ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Field, { label: "How many plates did it make?", value: draft.servings, onChange: (v) => set({ servings: v }), inputMode: "numeric", placeholder: "e.g. 4" }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, "No scale needed. Count plates of the size you usually serve, and you\u2019ll log it by the plate or half plate.")) : /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "How was it cooked?"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, COOK_STYLES.map((cs) => /* @__PURE__ */ React.createElement(Chip, { key: cs.id, on: style === cs.id, onClick: () => set({ cookStyle: cs.id }) }, cs.label))), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, styleInfo.note, draft.cookStyle ? "" : " Picked from your ingredients; tap another if it\u2019s wrong.")), estimated && draft.items.length > 0 && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[13px] leading-snug text-muted" }, estimateText), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => set({ weighOpen: !weighOpen, potId: weighOpen ? null : draft.potId, full: weighOpen ? "" : draft.full, weight: weighOpen ? "" : draft.weight }), "aria-expanded": weighOpen, className: "px-1 text-[12px] font-semibold text-accentink" }, weighOpen ? "Use the estimate instead" : "I weighed the finished food (optional)"), weighOpen && /* @__PURE__ */ React.createElement("div", { className: "space-y-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, /* @__PURE__ */ React.createElement(Chip, { on: !pot, onClick: () => set({ potId: null }) }, "Food only"), pots.map((pt) => /* @__PURE__ */ React.createElement(Chip, { key: pt.id, on: draft.potId === pt.id, onClick: () => set({ potId: pt.id }) }, pt.name, " ", /* @__PURE__ */ React.createElement("span", { className: "font-medium opacity-60" }, thousands(pt.g), " g"))), /* @__PURE__ */ React.createElement(Chip, { on: adding, onClick: () => setAdding((a) => !a) }, /* @__PURE__ */ React.createElement(Icon, { name: "Plus", size: 14 }), "Add a pot")), adding && /* @__PURE__ */ React.createElement("div", { className: "space-y-2 rounded-[20px] bg-raised p-3" }, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] leading-snug text-muted" }, "Weigh the empty pot once. Next time, weigh it full and Sculpt takes the pot off for you."), /* @__PURE__ */ React.createElement("div", { className: "grid grid-cols-2 gap-2" }, /* @__PURE__ */ React.createElement(Field, { label: "Pot name", value: potName, onChange: setPotName, inputMode: "text", placeholder: "Black pot", maxLength: 30 }), /* @__PURE__ */ React.createElement(Field, { label: "Empty pot", suffix: "g", value: potG, onChange: setPotG, placeholder: "900" })), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setScaleFor(scaleFor === "pot" ? null : "pot"), className: "px-1 text-[12px] font-semibold text-accentink" }, "No kitchen scale? Use a bathroom scale"), scaleFor === "pot" && /* @__PURE__ */ React.createElement(BathroomScale, { unit, pot: false, onUse: (g) => {
       setPotG(String(g));
       setScaleFor(null);
-    } }), /* @__PURE__ */ React.createElement(Btn, { size: "sm", className: "w-full", disabled: !(num(potG) > 0), onClick: addPot }, "Save pot")), pot ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Field, { label: "Full pot weight", suffix: "g", value: draft.full, onChange: (v) => set({ full: v }), hint: food > 0 ? `That’s ${thousands(food)} g of food once the ${thousands(pot.g)} g pot is taken off.` : `Weigh the pot with the food in it. The empty pot is ${thousands(pot.g)} g.` }), /* @__PURE__ */ React.createElement("div", { className: "mt-1 flex flex-wrap gap-x-4 px-1" }, /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setScaleFor(scaleFor === "full" ? null : "full"), className: "text-[12px] font-semibold text-accentink" }, "No kitchen scale? Use a bathroom scale"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => removePot(pot.id), className: "text-[12px] font-semibold text-muted" }, "Remove this pot")), scaleFor === "full" && /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(BathroomScale, { unit, pot: true, onUse: (g) => {
+    } }), /* @__PURE__ */ React.createElement(Btn, { size: "sm", className: "w-full", disabled: !(num(potG) > 0), onClick: addPot }, "Save pot")), pot ? /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Field, { label: "Full pot weight", suffix: "g", value: draft.full, onChange: (v) => set({ full: v }), hint: food > 0 ? `That\u2019s ${thousands(food)} g of food once the ${thousands(pot.g)} g pot is taken off.` : `Weigh the pot with the food in it. The empty pot is ${thousands(pot.g)} g.` }), /* @__PURE__ */ React.createElement("div", { className: "mt-1 flex flex-wrap gap-x-4 px-1" }, /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => setScaleFor(scaleFor === "full" ? null : "full"), className: "text-[12px] font-semibold text-accentink" }, "No kitchen scale? Use a bathroom scale"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => removePot(pot.id), className: "text-[12px] font-semibold text-muted" }, "Remove this pot")), scaleFor === "full" && /* @__PURE__ */ React.createElement("div", { className: "mt-2" }, /* @__PURE__ */ React.createElement(BathroomScale, { unit, pot: true, onUse: (g) => {
       set({ full: String(g) });
       setScaleFor(null);
-    } }))) : /* @__PURE__ */ React.createElement(
-      Field,
-      {
-        label: "Weight of the cooked food (optional)",
-        suffix: "g",
-        value: draft.weight,
-        onChange: (v) => set({ weight: v }),
-        placeholder: "Not weighed",
-        hint: food > 0 ? "Weighed: exact values per 100 g." : T.extra > 50 ? `Leave empty: Sculpt counts everything you added (${thousands(put0)} g) plus the water your rice, beans or garri soak up while cooking, about ${thousands(T.extra)} g more${T.water > 0 ? ` than the ${thousands(T.water)} g you recorded` : ""}. That makes ${thousands(T.cooked)} g. If you poured in more than that, record it and Sculpt will use it.` : hasWater ? `Leave empty: the pot weighs what went in, ${thousands(T.inPot)} g of food plus ${thousands(T.water)} g of water, so ${thousands(T.cooked)} g. With the lid on, that’s close enough.` : `Leave empty and Sculpt adds up the ingredients (${thousands(T.cooked)} g). Did you pour in water? Add it as an ingredient, “Water added to the pot”, or the weight comes out too low.`
-      }
-    )), draft.items.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, shown && /* @__PURE__ */ React.createElement(ResultCard, { r: shown, title: byPlate ? `One plate (1 of ${plates})` : "Per 100 g" }), !byPlate && !pot && weight > 0 && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[13px] leading-snug text-muted" }, "That’s ", thousands(weight), " g of food", estimated ? ", going by the ingredients" : "", ". Log it by weighing your plate, or pick a serving size."), T.micShare < RECIPE_MIC_SHARE && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Sculpt has vitamin data for only part of this pot, so its vitamins won’t count in Nutrients.")), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "Cooking changes the water, not the nutrients, so the pot holds exactly what you put in. Weighing gives values per 100 g; counting plates is enough to log by the plate."), !ready && missing && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[13px] font-medium text-danger", role: "alert" }, missing), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !ready, onClick: onSave }, draft.id ? "Save changes" : "Save recipe"), draft.id && /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "w-full", disabled: !ready, onClick: onSaveNew }, /* @__PURE__ */ React.createElement(Icon, { name: "Copy", size: 17 }), "Save as a new recipe"));
+    } }))) : /* @__PURE__ */ React.createElement(Field, { label: "Weight of the cooked food", suffix: "g", value: draft.weight, onChange: (v) => set({ weight: v }), placeholder: "Not weighed", hint: food > 0 ? "Weighed: exact values per 100 g." : "Leave empty to use the estimate above." }))), draft.items.length > 0 && /* @__PURE__ */ React.createElement(React.Fragment, null, shown && /* @__PURE__ */ React.createElement(ResultCard, { r: shown, title: byPlate ? `One plate (1 of ${plates})` : "Per 100 g" }), !byPlate && !pot && weight > 0 && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[13px] leading-snug text-muted" }, "That\u2019s ", thousands(weight), " g of food", estimated ? ", estimated from the ingredients and how it was cooked" : "", ". Log it by weighing your plate, or pick a serving size."), T.micShare < RECIPE_MIC_SHARE && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[12px] leading-snug text-muted" }, "Sculpt has vitamin data for only part of this pot, so its vitamins won\u2019t count in Nutrients.")), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, "Cooking changes the water, not the nutrients, so the pot keeps every kcal you put in. Sculpt estimates how much water stays in it from how it was cooked."), draft.id && /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement(Toggle, { label: "Fix a mistake (update today's logged portions)", checked: !!draft.fixToday, onChange: (v) => set({ fixToday: v }) }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, draft.fixToday ? "When you save, today\u2019s logged portions of this recipe are recalculated. Earlier days keep their values." : "Portions you already logged keep their values. Turn this on only to correct a mistake.")), !ready && missing && /* @__PURE__ */ React.createElement("p", { className: "px-1 text-[13px] font-medium text-danger", role: "alert" }, missing), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", disabled: !ready, onClick: onSave }, draft.id ? "Save changes" : "Save recipe"), draft.id && /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "w-full", disabled: !ready, onClick: onSaveNew }, /* @__PURE__ */ React.createElement(Icon, { name: "Copy", size: 17 }), "Save as a new recipe"));
   }
   const WaterGlass = ({ full }) => /* @__PURE__ */ React.createElement("svg", { viewBox: "0 0 24 32", className: "h-11 w-full", "aria-hidden": "true" }, /* @__PURE__ */ React.createElement("path", { d: "M3.5 3h17l-2 26h-13z", className: "sand", style: { fill: "rgb(var(--water))", transform: `scaleY(${full ? 1 : 0})`, transformOrigin: "12px 29px" } }), /* @__PURE__ */ React.createElement("path", { d: "M3.5 3h17l-2 26h-13z", fill: "none", strokeWidth: "1.6", strokeLinejoin: "round", style: { stroke: "rgb(var(--water))", opacity: full ? 1 : 0.45 } }));
   function WaterTracker({ date }) {
@@ -6608,7 +7182,7 @@ react-dom/cjs/react-dom-client.production.js:
     return /* @__PURE__ */ React.createElement("div", { className: "space-y-4" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "mb-2 text-[13px] font-medium text-muted" }, "Portion"), /* @__PURE__ */ React.createElement("div", { className: "flex flex-wrap gap-2" }, [0.5, 1, 1.5, 2].map((s) => /* @__PURE__ */ React.createElement(Chip, { key: s, on: scale === s, onClick: () => setScale(s) }, s === 0.5 ? "Half" : s === 1 ? "Standard" : `${s}×`)))), /* @__PURE__ */ React.createElement(ResultCard, { r: tot, title: `${r0(tot.grams)} g plate` }), /* @__PURE__ */ React.createElement("div", { className: "divide-y divide-line/50 rounded-[20px] bg-raised px-4" }, parts.map((pt, i) => /* @__PURE__ */ React.createElement("div", { key: i, className: "flex items-center justify-between gap-3 py-2.5" }, /* @__PURE__ */ React.createElement("span", { className: "min-w-0" }, /* @__PURE__ */ React.createElement("span", { className: "block text-[14px] font-semibold leading-snug" }, itemName(pt.food, pt.opt)), /* @__PURE__ */ React.createElement("span", { className: "block text-[12px] text-muted" }, SOURCES[pt.food.src])), /* @__PURE__ */ React.createElement("span", { className: "shrink-0 text-[14px] font-semibold tabular-nums" }, thousands(pt.r.kcal), " kcal")))), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", className: "w-full", onClick: onWeigh }, /* @__PURE__ */ React.createElement(Icon, { name: "Scale", size: 18 }), "Weigh the whole plate instead"), /* @__PURE__ */ React.createElement(Btn, { size: "lg", className: "w-full", onClick: onAction }, actionLabel));
   }
   function AddFoodSheet({ open, onClose, editItem, onCommit, start }) {
-    const { getRecipes, getLabelFoods, getPlates, saveRecipe, saveLabelFood, savePlate, deleteRecipe, deleteLabelFood, deletePlate, saveCustomFood, sample, sampleDenied, toast, confirm, rev } = useApp();
+    const { getRecipes, getLabelFoods, getPlates, saveRecipe, saveLabelFood, savePlate, deleteRecipe, deleteLabelFood, deletePlate, saveCustomFood, sample, sampleDenied, toast, confirm, rev, today, updateDay } = useApp();
     const extra = useMemo(() => userFoods(getLabelFoods(), getRecipes()), [rev]);
     const plates = getPlates();
     const [view, setView] = useState("search");
@@ -6755,7 +7329,17 @@ react-dom/cjs/react-dom-client.production.js:
         return;
       }
       const saved = saveRecipe(rc);
-      toast(recipe.id && !asNew ? "Recipe updated. Log a plate below." : "Recipe saved. Log a plate below.");
+      let fixed = 0;
+      if (recipe.fixToday && recipe.id && !asNew) {
+        const fresh = userFoods([], [saved])[0];
+        updateDay(today, (d) => ({ ...d, foods: d.foods.map((f) => {
+          if (!(f.ref && f.ref.id === "r:" + saved.id && f.ref.opt)) return f;
+          fixed += 1;
+          const it = makeFoodItem(fresh, f.ref.opt);
+          return { ...f, name: it.name, kcal: it.kcal, p: it.p, c: it.c, f: it.f };
+        }) }));
+      }
+      toast(fixed ? `Recipe updated. ${fixed === 1 ? "Today's portion was" : `${fixed} of today's portions were`} recalculated.` : recipe.id && !asNew ? "Recipe updated. Log a plate below." : "Recipe saved. Log a plate below.");
       setRecipe(null);
       setPickFor(null);
       const food = userFoods([], [saved])[0];
@@ -7190,6 +7774,14 @@ react-dom/cjs/react-dom-client.production.js:
       return /* @__PURE__ */ React.createElement("div", { key: it.id, className: "rounded-2xl bg-raised p-3" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-center gap-3" }, /* @__PURE__ */ React.createElement("span", { className: "text-[20px]", "aria-hidden": "true" }, it.e), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold leading-snug" }, it.n), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] leading-snug text-muted" }, it.unit, it.edible ? `, about ${Math.round(it.edible * 100)}% is meat` : "")), /* @__PURE__ */ React.createElement(PriceInput, { value: valOf(it.id, "price"), onChange: (v) => setVal(it.id, "price", v), label: `${it.n} price ${it.unit}`, suffix: cur })), it.sized && /* @__PURE__ */ React.createElement("div", { className: "mt-2 flex items-center justify-end gap-2" }, /* @__PURE__ */ React.createElement("span", { className: "text-[12px] text-muted" }, "Tub size"), /* @__PURE__ */ React.createElement(PriceInput, { decimal: true, value: valOf(it.id, "kg"), onChange: (v) => setVal(it.id, "kg", v), label: `${it.n} tub size in kg`, suffix: "kg" })), cpg != null && /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[12px] font-semibold text-accentink" }, "25 g of protein costs about ", moneyText(cpg * 25, cur)), it.sized && entry && entry.price > 0 && !(entry.kg > 0) && /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[12px] text-muted" }, "Add the tub size to work out the cost."));
     })), ranked.length > 0 && /* @__PURE__ */ React.createElement("section", { "aria-label": "Cheapest protein" }, /* @__PURE__ */ React.createElement(SectionHead, { title: "Cheapest protein where you shop", sub: "Longer bar, better value" }), /* @__PURE__ */ React.createElement("div", { className: "space-y-3 rounded-2xl bg-raised p-4" }, ranked.map((x, i) => /* @__PURE__ */ React.createElement("div", { key: x.it.id }, /* @__PURE__ */ React.createElement("div", { className: "flex items-baseline justify-between gap-3 text-[13px]" }, /* @__PURE__ */ React.createElement("span", { className: "min-w-0 truncate font-semibold" }, i + 1, ". ", x.it.n), /* @__PURE__ */ React.createElement("span", { className: "shrink-0 tabular-nums text-muted" }, moneyText(x.cpg * 25, cur), " per 25 g")), /* @__PURE__ */ React.createElement("div", { className: "mt-1.5 h-1.5 overflow-hidden rounded-full bg-surface" }, /* @__PURE__ */ React.createElement("div", { className: "h-full rounded-full bg-protein", style: { width: `${Math.max(6, Math.min(100, ranked[0].cpg / x.cpg * 100))}%` } })))))))));
   }
+  function proteinLevelCopy(rules) {
+    const r = rules && rules.cycle ? rules.glute : rules || {};
+    const w = rules && rules.cycle ? rules.waist : null;
+    const g = (x) => (Number(x) || 0).toFixed(1);
+    const full = w ? `${g(r.ppk)} g/kg on glute days, ${g(w.ppk)} on slim-waist days` : `${g(r.ppk)} g/kg`;
+    const budget = w ? `${g(r.bppk || r.ppk)} g/kg on glute days, ${g(w.bppk || w.ppk)} on slim-waist days` : `${g(r.bppk || r.ppk)} g/kg`;
+    return `Budget: ${budget} — realistic with whole foods and no protein powder. Full: ${full} — the most muscle protection, easiest with protein powder or plenty of meat, fish and eggs.`;
+  }
   function ProteinLevelPanel() {
     const { profile, saveProfile, plan, today, toast } = useApp();
     const [open, setOpen] = useState(false);
@@ -7207,7 +7799,7 @@ react-dom/cjs/react-dom-client.production.js:
       saveProfile({ ...profile, proteinLevel: lv });
       toast(lv === "budget" ? "Protein set to Budget" : "Protein set to Full");
     };
-    return /* @__PURE__ */ React.createElement(Panel, { "aria-label": "Protein target" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Protein target"), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[28px] font-semibold tabular-nums tracking-tight" }, r0(cur), " g ", /* @__PURE__ */ React.createElement("span", { className: "text-[14px] font-medium text-muted" }, "a day"))), /* @__PURE__ */ React.createElement("span", { className: "text-[26px]", "aria-hidden": "true" }, "🥚")), /* @__PURE__ */ React.createElement(Segmented, { className: "mt-3", label: "Protein level", options: [{ value: "full", label: `Full · ${r0(full)} g` }, { value: "budget", label: `Budget · ${r0(budget)} g` }], value: level, onChange: pick }), /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-muted" }, level === "budget" ? "Budget still protects your muscle and is easier to afford. Switch to Full when protein is easy to get." : "Full gives your muscles a little extra. Budget still protects them when protein gets expensive."), sculpt && cyc && /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[13px] leading-snug text-muted" }, "Glute days ", r0(cyc.glute.protein), " g, slim-waist days ", r0(cyc.waist.protein), " g."), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[13px] leading-snug text-muted" }, "Based on ", plan.refWhy, " (", kgText(plan.refKg, profile.unit), "). About ", perMeal, " g at each meal."), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "mt-3 w-full", onClick: () => setOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Coins", size: 16 }), "Compare protein prices"), /* @__PURE__ */ React.createElement(ProteinSheet, { open, onClose: () => setOpen(false), startTab: "prices" }));
+    return /* @__PURE__ */ React.createElement(Panel, { "aria-label": "Protein target" }, /* @__PURE__ */ React.createElement("div", { className: "flex items-start justify-between gap-3" }, /* @__PURE__ */ React.createElement("div", null, /* @__PURE__ */ React.createElement("p", { className: "text-[13px] font-medium text-muted" }, "Protein target"), /* @__PURE__ */ React.createElement("p", { className: "font-display text-[28px] font-semibold tabular-nums tracking-tight" }, r0(cur), " g ", /* @__PURE__ */ React.createElement("span", { className: "text-[14px] font-medium text-muted" }, "a day"))), /* @__PURE__ */ React.createElement("span", { className: "text-[26px]", "aria-hidden": "true" }, "🥚")), /* @__PURE__ */ React.createElement(Segmented, { className: "mt-3", label: "Protein level", options: [{ value: "full", label: `Full · ${r0(full)} g` }, { value: "budget", label: `Budget · ${r0(budget)} g` }], value: level, onChange: pick }), /* @__PURE__ */ React.createElement("p", { className: "mt-3 text-[13px] leading-snug text-muted" }, proteinLevelCopy(plan.rules)), sculpt && cyc && /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[13px] leading-snug text-muted" }, "Glute days ", r0(cyc.glute.protein), " g, slim-waist days ", r0(cyc.waist.protein), " g."), /* @__PURE__ */ React.createElement("p", { className: "mt-2 text-[13px] leading-snug text-muted" }, "Based on ", plan.refWhy, " (", kgText(plan.refKg, profile.unit), "). About ", perMeal, " g at each meal."), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "mt-3 w-full", onClick: () => setOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "Coins", size: 16 }), "Compare protein prices"), /* @__PURE__ */ React.createElement(ProteinSheet, { open, onClose: () => setOpen(false), startTab: "prices" }));
   }
   function OnlineSearch({ q, onPick }) {
     const { profile } = useApp();
@@ -7343,29 +7935,21 @@ react-dom/cjs/react-dom-client.production.js:
     return /* @__PURE__ */ React.createElement("div", { className: "fixed inset-x-0 z-40 px-4", style: { bottom: "calc(env(safe-area-inset-bottom, 0px) + 72px)" }, role: "timer", "aria-label": "Rest timer" }, /* @__PURE__ */ React.createElement("div", { className: "mx-auto flex max-w-md items-center gap-3 rounded-2xl bg-[#2B2033] px-4 py-3 text-white shadow-xl ring-1 ring-white/10" }, /* @__PURE__ */ React.createElement(Icon, { name: "Timer", size: 20, className: "shrink-0 text-[#FFC85C]" }), /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "font-display text-[20px] font-bold leading-none tabular-nums" }, Math.floor(left / 60), ":", String(left % 60).padStart(2, "0")), /* @__PURE__ */ React.createElement("p", { className: "truncate text-[12px] text-white/70" }, "Rest, then your next set of ", rest.name)), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: onAdd, className: "rounded-lg px-2 py-1.5 text-[13px] font-bold text-[#FFB4A8]" }, "+30 s"), /* @__PURE__ */ React.createElement("button", { type: "button", onClick: () => onDone(false), className: "rounded-lg px-2 py-1.5 text-[13px] font-bold text-white" }, "Skip")));
   }
   function GluteSession() {
-    const { today, getDay, rev, toast } = useApp();
+    const { profile, today, getDay, updateDay, rev, toast } = useApp();
     const hist = useMemo(() => readLiftHistory(), [rev]);
-    const lifts = getDay(today).lifts || {};
+    const day = getDay(today);
+    const lifts = day.lifts || {};
     const [rest, setRest] = useState(null);
-    const done = GLUTE_SLOTS.filter((s) => Object.keys(s.v).some((eq) => (lifts[s.v[eq].id] || []).length)).length;
-    return /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(
-      SectionHead,
-      {
-        title: "Glute builder session",
-        sub: "Beat last time by a rep or a little weight.",
-        aside: /* @__PURE__ */ React.createElement("span", { className: `text-[13px] font-semibold tabular-nums ${done === 4 ? "text-success" : "text-muted"}` }, done, "/4 done")
-      }
-    ), /* @__PURE__ */ React.createElement(WarmupCard, null), /* @__PURE__ */ React.createElement("div", { className: "mt-3 space-y-3" }, GLUTE_SLOTS.map((s) => /* @__PURE__ */ React.createElement(ExerciseCard, { key: s.id, slot: s, lifts, hist, onRest: (secs, name) => setRest({ endAt: Date.now() + secs * 1e3, name }) }))), rest && /* @__PURE__ */ React.createElement(
-      RestBar,
-      {
-        rest,
-        onAdd: () => setRest((r) => ({ ...r, endAt: r.endAt + 3e4 })),
-        onDone: (fin) => {
-          setRest(null);
-          if (fin) toast("Rest done. Time for your next set.");
-        }
-      }
-    ));
+    const split = usesSplit(profile);
+    const dayId = split ? suggestSplitDay(today) : null;
+    const plan = split ? GLUTE_SPLIT.find((x) => x.id === dayId) || GLUTE_SPLIT[0] : null;
+    const slots = plan ? plan.slots : GLUTE_SLOTS;
+    const done = slots.filter((s) => Object.keys(s.v).some((eq) => (lifts[s.v[eq].id] || []).length)).length;
+    const pickDay = (id) => updateDay(today, (d) => ({ ...d, gluteDay: id }));
+    return /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: plan ? plan.name : "Glute builder session", sub: "Beat last time by a rep or a little weight.", aside: /* @__PURE__ */ React.createElement("span", { className: `text-[13px] font-semibold tabular-nums ${done === slots.length ? "text-success" : "text-muted"}` }, done, "/", slots.length, " done") }), plan && /* @__PURE__ */ React.createElement("div", { className: "mb-3" }, /* @__PURE__ */ React.createElement(Segmented, { size: "sm", label: "Glute day", options: GLUTE_SPLIT.map((x, i) => ({ value: x.id, label: `Day ${i + 1}` })), value: plan.id, onChange: pickDay }), /* @__PURE__ */ React.createElement("p", { className: "mt-1.5 px-1 text-[12px] leading-snug text-muted" }, plan.focus, " Sculpt moves to the next day after each session.")), /* @__PURE__ */ React.createElement(WarmupCard, null), /* @__PURE__ */ React.createElement("div", { className: "mt-3 space-y-3" }, slots.map((s) => /* @__PURE__ */ React.createElement(ExerciseCard, { key: (plan ? plan.id + "-" : "") + s.id, slot: s, lifts, hist, onRest: (secs, name) => setRest({ endAt: Date.now() + secs * 1e3, name }) }))), rest && /* @__PURE__ */ React.createElement(RestBar, { rest, onAdd: () => setRest((r) => ({ ...r, endAt: r.endAt + 3e4 })), onDone: (fin) => {
+      setRest(null);
+      if (fin) toast("Rest done. Time for your next set.");
+    } }));
   }
   function SculptHub() {
     const { profile, saveProfile, today, getDay, toast } = useApp();
@@ -7831,13 +8415,13 @@ react-dom/cjs/react-dom-client.production.js:
   function PersonalBests({ hist }) {
     const { profile } = useApp();
     const ids = [];
-    (profile.sex === "female" ? GLUTE_SLOTS : STRENGTH_SLOTS).forEach((s) => {
+    (profile.sex === "female" ? (usesSplit(profile) ? ALL_GLUTE_SLOTS : GLUTE_SLOTS) : STRENGTH_SLOTS).forEach((s) => {
       const own = Object.keys(hist).filter((id) => VARIANTS[id] && VARIANTS[id].slot === s.id);
       (own.length ? own : [(s.v[profile.equipment] || s.v.gym).id]).forEach((id) => {
         if (!ids.includes(id)) ids.push(id);
       });
     });
-    return /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "Personal bests", sub: profile.sex === "female" ? "Heaviest set for each glute exercise you’ve logged." : "Best set for each strength exercise you’ve logged." }), /* @__PURE__ */ React.createElement(Panel, { className: "divide-y divide-line/50 py-1" }, ids.map((id) => {
+    return /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "Personal bests", sub: profile.sex === "female" ? "Heaviest set for each exercise in your glute plan." : "Best set for each strength exercise you’ve logged." }), /* @__PURE__ */ React.createElement(Panel, { className: "divide-y divide-line/50 py-1" }, ids.map((id) => {
       const h = hist[id] || [];
       const pb = bestOf(h.reduce((a, x) => a.concat(x.entries), []));
       const pbDay = pb ? h.find((x) => x.entries.some((e) => e.id === pb.id)) : null;
@@ -8023,7 +8607,7 @@ react-dom/cjs/react-dom-client.production.js:
   function WeeklySheet({ open, onClose }) {
     const { profile, saveProfile, today, getMeasures, saveMeasure, toast, go } = useApp();
     const rv = useWeeklyReview();
-    const unit = profile.units;
+    const unit = profile.unit;
     const mine = getMeasures().find((m) => m.date === today) || {};
     const [kg, setKg] = useState("");
     const [waist, setWaist] = useState("");
@@ -8043,6 +8627,8 @@ react-dom/cjs/react-dom-client.production.js:
       const wc = lenIn(num(waist), unit);
       if (wc >= 40 && wc <= 250) rec.waistCm = r1(wc);
       saveMeasure(today, rec);
+      const newest = store.keys("measure:").map((k) => ({ d: k.slice(8), m: store.get(k) })).filter((x) => x.m && x.m.weightKg > 0).map((x) => x.d).sort().pop();
+      if (newest === today && Math.abs(rec.weightKg - profile.weightKg) >= 0.05) saveProfile({ ...profile, weightKg: rec.weightKg });
       buzz(10);
       toast("Weigh-in saved");
     };
@@ -8071,7 +8657,7 @@ react-dom/cjs/react-dom-client.production.js:
     const { profile } = useApp();
     const rv = useWeeklyReview();
     const [open, setOpen] = useState(false);
-    const unit = profile.units;
+    const unit = profile.unit;
     const rows = weeklyHistory(rv);
     return /* @__PURE__ */ React.createElement("section", null, /* @__PURE__ */ React.createElement(SectionHead, { title: "Weekly check-ins", sub: "Your average weight each week, compared with your plan." }), /* @__PURE__ */ React.createElement(Panel, null, rows.length ? /* @__PURE__ */ React.createElement("ul", { className: "divide-y divide-line/50" }, rows.map((w) => /* @__PURE__ */ React.createElement("li", { key: w.end, className: "flex items-center gap-3 py-2.5" }, /* @__PURE__ */ React.createElement("div", { className: "min-w-0 flex-1" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold" }, "Week to ", shortDate(w.end)), /* @__PURE__ */ React.createElement("p", { className: "text-[12px] text-muted" }, kgText(w.avg, unit), " average · food logged ", w.logged, " of ", w.days, " days")), /* @__PURE__ */ React.createElement("div", { className: "shrink-0 text-right" }, /* @__PURE__ */ React.createElement("p", { className: "text-[14px] font-semibold tabular-nums" }, w.change != null ? signedW(w.change, unit) : "—"), /* @__PURE__ */ React.createElement("span", { className: `inline-block rounded-full px-2 py-0.5 text-[11px] font-bold ${WEEK_TONE[w.tone]}` }, w.label))))) : /* @__PURE__ */ React.createElement("p", { className: "text-[14px] leading-snug text-muted" }, "Your check-in day is ", DOW_FULL[rv.checkDay], ". Weigh in that morning, and each week shows up here with its verdict."), /* @__PURE__ */ React.createElement(Btn, { variant: "soft", size: "sm", className: "mt-3 w-full", onClick: () => setOpen(true) }, /* @__PURE__ */ React.createElement(Icon, { name: "CalendarCheck", size: 16 }), "This week’s check-in")), /* @__PURE__ */ React.createElement(WeeklySheet, { open, onClose: () => setOpen(false) }));
   }
@@ -8105,6 +8691,7 @@ react-dom/cjs/react-dom-client.production.js:
     })));
   }
   function App() {
+    useState(() => runMigrations());
     const [profile, setProfile] = useState(() => migrateProfile(store.get("profile")));
     const [theme, setThemeState] = useState(() => store.get("theme") === "light" ? "light" : "dark");
     const [tab, setTab] = useState("home");
@@ -8205,9 +8792,12 @@ react-dom/cjs/react-dom-client.production.js:
       const cur = readDay(k);
       const next = typeof fn === "function" ? fn(cur) : { ...cur, ...fn };
       const pl = planRef.current;
-      if (pl) {
+      const stamped = !!(cur.t && cur.t.kcal > 0);
+      if (pl && (k === toKey() || !stamped)) {
         const t2 = dayTargets(pl, k, (x) => x === k ? dayTypeOf(next, k) : dayTypeOf(readDay(x), x), next);
         next.t = { kcal: r0(t2.kcal), p: r0(t2.protein), c: r0(t2.carbs), f: r0(t2.fat) };
+      } else if (stamped) {
+        next.t = cur.t;
       }
       delete next.water;
       store.set("day:" + k, next);
@@ -8271,6 +8861,7 @@ react-dom/cjs/react-dom-client.production.js:
       bump();
     }, [bump]);
     const reloadAll = useCallback(() => {
+      runMigrations();
       setProfile(migrateProfile(store.get("profile")));
       setThemeState(store.get("theme") === "light" ? "light" : "dark");
       setTab("home");
